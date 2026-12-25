@@ -27,7 +27,7 @@ use agent_client_protocol::v1::schema::{
     StopReason, TextContent, ToolCall, ToolCallUpdate,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{AcpAgent, Agent, Client};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use async_trait::async_trait;
 use serde_json::Value;
 use sujinn_proto::methods::BackendStatus;
@@ -164,21 +164,20 @@ async fn run(
         ..Default::default()
     }));
 
-    let agent = match AcpAgent::from_args(
-        std::iter::once(command.display().to_string())
-            .chain(["--profile".to_string(), "acp".to_string()])
-            .chain(launch.args()),
-    ) {
-        Ok(agent) => agent,
-        Err(error) => {
-            launch.cleanup();
-            return finish(&state, &tx, format!("cannot launch dsh: {error}")).await;
-        }
-    };
+    let config = AcpAgentConfig::new(command.display().to_string())
+        .args(
+            ["--profile".to_string(), "acp".to_string()]
+                .into_iter()
+                .chain(launch.args()),
+        )
+        .envs(req.env.clone());
+    let agent = AcpAgent::new(config);
 
     let handler_tx = tx.clone();
     let handler_state = state.clone();
     let handler_decider = decider.clone();
+    let handler_cwd = req.cwd.clone();
+    let handler_permission = req.permission.sandbox_mode().to_string();
     let flow_tx = tx.clone();
     let flow_state = state.clone();
     let flow_cancel = cancel.clone();
@@ -205,7 +204,8 @@ async fn run(
             async move |request: RequestPermissionRequest,
                         responder: Responder<RequestPermissionResponse>,
                         _cx: ConnectionTo<Agent>| {
-                let prompt_request = permission_request(&request);
+                let prompt_request =
+                    permission_request(&request, &handler_cwd, &handler_permission);
                 let decision = handler_decider.decide(&prompt_request).await;
                 let outcome = choose_outcome(&request.options, decision);
                 responder.respond(RequestPermissionResponse::new(outcome))?;
@@ -424,9 +424,14 @@ fn map_update(update: &SessionUpdate, state: &mut RunState) -> Option<WorkerEven
         SessionUpdate::Plan(_) => Some(WorkerEvent::Status {
             phase: "plan".to_string(),
         }),
-        SessionUpdate::UsageUpdate(_) => Some(WorkerEvent::Status {
-            phase: "usage".to_string(),
-        }),
+        SessionUpdate::UsageUpdate(usage) => {
+            let tokens = usage
+                .cumulative_usage
+                .value()
+                .map(|cumulative| cumulative.usage.total_tokens)
+                .unwrap_or(usage.used);
+            Some(WorkerEvent::Usage { tokens })
+        }
         _ => None,
     }
 }
@@ -485,7 +490,11 @@ fn acp_mcp_servers(configs: &[McpServerConfig]) -> Vec<McpServer> {
 }
 
 /// 权限请求 → 统一的权限请求。
-fn permission_request(request: &RequestPermissionRequest) -> PermissionRequest {
+fn permission_request(
+    request: &RequestPermissionRequest,
+    cwd: &std::path::Path,
+    permission: &str,
+) -> PermissionRequest {
     let fields = &request.tool_call.fields;
     PermissionRequest {
         session_id: request.session_id.to_string(),
@@ -493,6 +502,8 @@ fn permission_request(request: &RequestPermissionRequest) -> PermissionRequest {
         title: fields.title.clone(),
         kind: fields.kind.map(|kind| format!("{kind:?}").to_lowercase()),
         input: fields.raw_input.clone(),
+        cwd: cwd.to_path_buf(),
+        permission: permission.to_string(),
     }
 }
 
@@ -616,7 +627,7 @@ mod tests {
                 .raw_input(serde_json::json!({"command": "ls"})),
         );
         let request = RequestPermissionRequest::new(SessionId::new("s1"), update, vec![]);
-        let mapped = permission_request(&request);
+        let mapped = permission_request(&request, std::path::Path::new("/tmp/workspace"), "write");
         assert_eq!(mapped.session_id, "s1");
         assert_eq!(mapped.tool.as_deref(), Some("Bash"));
         assert_eq!(mapped.title.as_deref(), Some("运行命令"));

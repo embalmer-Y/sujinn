@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use sujinn_adapters::AgentAdapter;
 use sujinn_core::memory::Memory;
-use sujinn_core::{Db, EventLog, Paths};
+use sujinn_core::{Db, EventLog, Paths, Secrets};
 use tokio_util::sync::CancellationToken;
 
+use crate::approval::Approvals;
 use crate::auth::ServerAuth;
 use crate::lead::Lead;
 use crate::orchestrator::Orchestrator;
@@ -44,6 +45,10 @@ pub struct AppState {
     pub orchestrator: Arc<Orchestrator>,
     /// 六层记忆。
     pub memory: Arc<Memory>,
+    /// 审批。
+    pub approvals: Arc<Approvals>,
+    /// 文件密钥。
+    pub secrets: Arc<Secrets>,
     /// 设备 → 它当前打开的连接，用于撤销时立即断开。
     connections: Mutex<HashMap<String, Vec<(u64, CancellationToken)>>>,
     next_connection_id: AtomicUsize,
@@ -65,6 +70,8 @@ impl AppState {
         lead: Arc<Lead>,
         orchestrator: Arc<Orchestrator>,
         memory: Arc<Memory>,
+        approvals: Arc<Approvals>,
+        secrets: Arc<Secrets>,
     ) -> Self {
         Self {
             paths,
@@ -78,6 +85,8 @@ impl AppState {
             lead,
             orchestrator,
             memory,
+            approvals,
+            secrets,
             connections: Mutex::new(HashMap::new()),
             next_connection_id: AtomicUsize::new(1),
             active: AtomicUsize::new(0),
@@ -246,7 +255,9 @@ mod tests {
     use super::*;
 
     fn state(options: ServerOptions) -> AppState {
+        use crate::approval::Approvals;
         use sujinn_adapters::{Adapters, StubAdapter};
+        use sujinn_core::Secrets;
         use sujinn_core::memory::Memory;
 
         let db = Arc::new(Db::open_in_memory().unwrap());
@@ -254,6 +265,8 @@ mod tests {
         let auth = Arc::new(ServerAuth::new(db.clone()));
         let paths = Paths::resolve(Some(std::path::Path::new("/tmp/sujinn-test"))).unwrap();
         let memory = Arc::new(Memory::new(&paths, db.clone(), events.clone()));
+        let approvals = Arc::new(Approvals::new(db.clone(), events.clone()));
+        let secrets = Arc::new(Secrets::for_home(&paths.home));
         let stub: Arc<dyn AgentAdapter> = Arc::new(StubAdapter);
         let lead = Lead::spawn(
             stub.clone(),
@@ -261,6 +274,7 @@ mod tests {
             db.clone(),
             events.clone(),
             memory.clone(),
+            secrets.clone(),
             None,
         );
         let adapters = Arc::new(Adapters::new(vec![stub.clone()]));
@@ -271,6 +285,8 @@ mod tests {
             adapters,
             lead.clone(),
             memory.clone(),
+            approvals.clone(),
+            secrets.clone(),
         );
         AppState::new(
             paths,
@@ -282,6 +298,8 @@ mod tests {
             lead,
             orchestrator,
             memory,
+            approvals,
+            secrets,
         )
     }
 

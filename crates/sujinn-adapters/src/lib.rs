@@ -74,6 +74,8 @@ pub struct WorkerRequest {
     pub reasoning_effort: Option<String>,
     /// 挂给会话的 MCP 服务器（主 Bot 用；worker 通常为空）。
     pub mcp_servers: Vec<McpServerConfig>,
+    /// 只注入这个子进程的环境变量（来自文件密钥，不进入 sujinnd 自己的环境）。
+    pub env: BTreeMap<String, String>,
 }
 
 /// 适配器产出的统一事件。
@@ -102,6 +104,10 @@ pub enum WorkerEvent {
     },
     Status {
         phase: String,
+    },
+    /// 累计或近似的 token 用量；用来做任务/每日预算。
+    Usage {
+        tokens: u64,
     },
     Final {
         text: String,
@@ -139,6 +145,12 @@ pub struct PermissionRequest {
     /// 工具调用的原始输入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
+    /// 这个 worker 的工作区（任务 worktree）；用来判断路径是否在工作区内。
+    #[serde(default)]
+    pub cwd: std::path::PathBuf,
+    /// `read-only` 或 `write`。
+    #[serde(default)]
+    pub permission: String,
 }
 
 /// 权限决定的去向。
@@ -225,6 +237,12 @@ impl AgentAdapter for StubAdapter {
             .filter(|value| !value.trim().is_empty());
         let write_content = std::env::var("SUJINN_STUB_WRITE_CONTENT")
             .unwrap_or_else(|_| "written by the sujinn stub\n".to_string());
+        let stub_tokens = std::env::var("SUJINN_STUB_TOKENS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
+        let echo_env = std::env::var("SUJINN_STUB_ECHO_ENV")
+            .ok()
+            .filter(|name| !name.trim().is_empty());
         let new_session = req.session_id.is_none();
         let session_id = req
             .session_id
@@ -257,7 +275,15 @@ impl AgentAdapter for StubAdapter {
                     session_id: session_id.clone(),
                 })
                 .await;
-            let text = format!("（stub）已执行子任务 {}：{}", req.subtask_id, req.prompt);
+            let mut text = format!("（stub）已执行子任务 {}：{}", req.subtask_id, req.prompt);
+            if let Some(name) = &echo_env {
+                let value = req
+                    .env
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "<unset>".to_string());
+                text.push_str(&format!(" [env {name}={value}]"));
+            }
             let _ = tx
                 .send(WorkerEvent::Status {
                     phase: "turn_start".into(),
@@ -305,6 +331,9 @@ impl AgentAdapter for StubAdapter {
                     });
                     return;
                 }
+            }
+            if let Some(tokens) = stub_tokens {
+                let _ = tx.send(WorkerEvent::Usage { tokens }).await;
             }
             let _ = tx.send(WorkerEvent::Text { text: text.clone() }).await;
             let _ = tx.send(WorkerEvent::Final { text: text.clone() }).await;
@@ -364,6 +393,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             mcp_servers: vec![],
+            env: Default::default(),
         }
     }
 

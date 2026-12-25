@@ -98,6 +98,13 @@ pub fn authorize(principal: &Principal, method: &str) -> Result<(), RpcError> {
                 | MEMORY_LIST
                 | MEMORY_FORGET
                 | MEMORY_CONSOLIDATE
+                | SETTINGS_GET
+                | SETTINGS_SET
+                | SECRETS_STATUS
+                | BACKENDS_STATUS
+                | AUDIT_LIST
+                | APPROVALS_LIST
+                | APPROVALS_RESOLVE
         ),
         Principal::Device { .. } => !matches!(method, PAIRING_CREATE_OFFER | AUTH_LIST_DEVICES),
         Principal::Ticket { .. } => {
@@ -184,6 +191,8 @@ fn idempotent_method(method: &str) -> bool {
             | MEMORY_LESSONS_ADD
             | MEMORY_FORGET
             | MEMORY_CONSOLIDATE
+            | SETTINGS_SET
+            | APPROVALS_RESOLVE
     )
 }
 
@@ -231,6 +240,13 @@ async fn execute(
         MEMORY_LIST => memory_list(state, params),
         MEMORY_FORGET => memory_forget(state, params),
         MEMORY_CONSOLIDATE => memory_consolidate(state, params).await,
+        SETTINGS_GET => settings_get(state, params),
+        SETTINGS_SET => settings_set(state, ctx, params),
+        SECRETS_STATUS => secrets_status(state, params),
+        BACKENDS_STATUS => backends_status(state).await,
+        AUDIT_LIST => audit_list(state, params),
+        APPROVALS_LIST => approvals_list(state, params),
+        APPROVALS_RESOLVE => approvals_resolve(state, ctx, params),
         other => Err(RpcError::new(
             "method_not_found",
             format!("unknown method: {other}"),
@@ -308,11 +324,161 @@ fn memory_forget(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError
 }
 
 /// 记忆服务把参数错误报成 `CoreError::Invalid`；对客户端是 invalid_params。
-fn memory_error(error: sujinn_core::CoreError) -> RpcError {
+pub(crate) fn memory_error(error: sujinn_core::CoreError) -> RpcError {
     match error {
         sujinn_core::CoreError::Invalid(message) => RpcError::new("invalid_params", message),
         other => internal(other),
     }
+}
+
+fn settings_get(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: SettingsGetParams = parse(params)?;
+    if let Some(keys) = &params.keys {
+        for key in keys {
+            if sujinn_core::settings::known(key.trim()).is_none() {
+                return Err(RpcError::new(
+                    "invalid_params",
+                    format!("unknown setting: {key}"),
+                ));
+            }
+        }
+    }
+    let mut settings = Vec::new();
+    for def in sujinn_core::settings::KNOWN {
+        if let Some(keys) = &params.keys
+            && !keys.iter().any(|key| key.trim() == def.key)
+        {
+            continue;
+        }
+        if let Some(prefix) = &params.prefix
+            && !def.key.starts_with(prefix)
+        {
+            continue;
+        }
+        let stored = sujinn_core::settings::stored(&state.db, def.key).map_err(internal)?;
+        let (value, updated_at, updated_by) = match stored {
+            Some((value, updated_at, updated_by)) => (value, Some(updated_at), Some(updated_by)),
+            None => (def.default.to_string(), None, None),
+        };
+        settings.push(SettingItem {
+            key: def.key.to_string(),
+            value,
+            default: Some(def.default.to_string()),
+            updated_at,
+            updated_by,
+        });
+    }
+    to_value(SettingsGetResult { settings })
+}
+
+fn settings_set(state: &Arc<AppState>, ctx: &ConnCtx, params: Value) -> Result<Value, RpcError> {
+    let params: SettingsSetParams = parse(params)?;
+    let key = params.key.trim().to_string();
+    let Some(def) = sujinn_core::settings::known(&key) else {
+        return Err(RpcError::new(
+            "invalid_params",
+            format!("unknown setting: {key}"),
+        ));
+    };
+    let actor = principal_actor(&ctx.principal);
+    let previous = sujinn_core::settings::get(&state.db, &key).map_err(internal)?;
+    match &params.value {
+        Some(value) => {
+            let value = if matches!(def.kind, "enum" | "bool" | "int") {
+                value.trim().to_string()
+            } else {
+                value.clone()
+            };
+            sujinn_core::settings::validate(&key, &value)
+                .map_err(|error| RpcError::new("invalid_params", error.to_string()))?;
+            sujinn_core::settings::set(&state.db, &key, &value, &actor).map_err(internal)?;
+        }
+        None => {
+            sujinn_core::settings::remove(&state.db, &key, &actor).map_err(internal)?;
+        }
+    }
+    let value = sujinn_core::settings::effective(&state.db, &key)
+        .map_err(internal)?
+        .unwrap_or_default();
+    let effective_value = if params.value.is_some() {
+        Some(value.clone())
+    } else {
+        Some(def.default.to_string())
+    };
+    let updated_at = sujinn_core::now_ms();
+    if let Err(error) = state.events.append(
+        KIND_SETTINGS_CHANGED,
+        json!({
+            "key": key,
+            "value": effective_value,
+            "previous": previous,
+            "updated_by": actor,
+        }),
+    ) {
+        tracing::warn!("cannot emit settings.changed: {error}");
+    }
+    to_value(SettingsSetResult {
+        key,
+        value: effective_value,
+        previous,
+        default: Some(def.default.to_string()),
+        updated_at,
+    })
+}
+
+fn secrets_status(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: SecretsStatusParams = parse(params)?;
+    let statuses = state
+        .secrets
+        .statuses(params.names.as_deref())
+        .map_err(|error| RpcError::new("invalid_params", error.to_string()))?;
+    let secrets = statuses
+        .into_iter()
+        .map(|(name, set, source)| SecretStatus {
+            name,
+            set,
+            source: source.to_string(),
+        })
+        .collect();
+    to_value(SecretsStatusResult { secrets })
+}
+
+async fn backends_status(state: &Arc<AppState>) -> Result<Value, RpcError> {
+    let backends = futures_util::future::join_all(state.backends.iter().map(|b| b.detect())).await;
+    to_value(BackendsStatusResult { backends })
+}
+
+fn audit_list(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: AuditListParams = parse(params)?;
+    let entries = sujinn_core::audit::list(
+        &state.db,
+        params.action.as_deref(),
+        params.limit.unwrap_or(100),
+    )
+    .map_err(internal)?;
+    to_value(AuditListResult { entries })
+}
+
+fn approvals_list(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: ApprovalListParams = parse(params)?;
+    let approvals = state
+        .approvals
+        .list(
+            params.status.as_deref(),
+            params.task_id.as_deref(),
+            params.limit.unwrap_or(100),
+        )
+        .map_err(memory_error)?;
+    to_value(ApprovalListResult { approvals })
+}
+
+fn approvals_resolve(
+    state: &Arc<AppState>,
+    ctx: &ConnCtx,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let actor = principal_actor(&ctx.principal);
+    state.orchestrator.approvals_resolve(params, &actor)
 }
 
 async fn memory_consolidate(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
@@ -483,13 +649,17 @@ fn record(device: Device) -> DeviceRecord {
     }
 }
 
-fn audit(state: &AppState, principal: &Principal, action: &str, target: Option<&str>) {
-    let actor = match principal {
+fn principal_actor(principal: &Principal) -> String {
+    match principal {
         Principal::Local => "local".to_string(),
         Principal::Agent { name } => format!("agent:{name}"),
         Principal::Device { id, .. } => format!("device:{id}"),
         Principal::Ticket { device_id, .. } => format!("ticket:{device_id}"),
-    };
+    }
+}
+
+fn audit(state: &AppState, principal: &Principal, action: &str, target: Option<&str>) {
+    let actor = principal_actor(principal);
     if let Err(error) = sujinn_core::audit(&state.db, &actor, action, target) {
         tracing::warn!("audit write failed: {error}");
     }

@@ -9,20 +9,22 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sujinn_adapters::{
-    Adapters, AgentAdapter, DenyAll, DshAdapter, McpServerConfig, PermissionDecider, StubAdapter,
+    Adapters, AgentAdapter, DshAdapter, McpServerConfig, PermissionDecider, StubAdapter,
 };
 use sujinn_core::memory::Memory;
-use sujinn_core::{AuthStore, Db, EventLog, InstanceLock, Paths};
+use sujinn_core::{AuthStore, Db, EventLog, InstanceLock, Paths, Secrets};
 use sujinn_proto::pairing;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+mod approval;
 mod auth;
 mod chat;
 mod conn;
 mod http;
 mod lead;
 mod orchestrator;
+mod policy;
 mod rpc;
 mod state;
 
@@ -58,16 +60,33 @@ enum Command {
     Devices,
     /// 撤销设备
     Revoke { device_id: String },
+    /// 管理文件密钥（不经过会话，不打印密钥值）
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// 从 stdin 读取值并保存
+    Set { name: String },
+    /// 列出磁盘上保存的密钥名
+    List,
+    /// 查看某些名字是否已设置（不返回值）
+    Status { names: Vec<String> },
+    /// 删除一个密钥
+    Remove { name: String },
 }
 
 #[derive(clap::Args)]
 struct ServeArgs {
-    /// 监听地址。默认只监听 loopback
-    #[arg(long, default_value = "127.0.0.1")]
-    bind: String,
-    /// 监听端口；0 表示由系统分配
-    #[arg(long, default_value_t = 8787)]
-    port: u16,
+    /// 监听地址。省略时用设置 server.bind（默认只监听 loopback）
+    #[arg(long)]
+    bind: Option<String>,
+    /// 监听端口；0 表示由系统分配。省略时用设置 server.port
+    #[arg(long)]
+    port: Option<u16>,
     /// 不监听 Unix socket
     #[arg(long)]
     no_unix: bool,
@@ -86,9 +105,9 @@ struct ServeArgs {
     /// 额外允许的 Host，可重复
     #[arg(long = "allowed-host")]
     allowed_host: Vec<String>,
-    /// 主 Bot 的后端：dsh 或 stub。dsh 不可用时退回 stub
-    #[arg(long, default_value = "dsh")]
-    lead: String,
+    /// 主 Bot 的后端：dsh 或 stub。省略时用设置 lead.backend
+    #[arg(long)]
+    lead: Option<String>,
     /// 浏览器聊天页的构建产物目录。默认 SUJINN_WEB_DIST，或 ./web/dist
     #[arg(long)]
     web_dist: Option<PathBuf>,
@@ -124,15 +143,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Pair { label, ttl } => pair(home, label, ttl),
         Command::Devices => devices(home),
         Command::Revoke { device_id } => revoke(home, &device_id),
+        Command::Secret { action } => secret(home, action),
     }
 }
 
 async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
-    let bind: IpAddr = args.bind.parse().context("invalid --bind")?;
-    if !bind.is_loopback() && !args.allow_insecure {
-        anyhow::bail!("非 loopback 的明文监听要显式加 --allow-insecure（--bind {bind}）");
-    }
-
     let paths = Paths::resolve(home)?;
     paths.ensure_dirs()?;
     // 同一数据目录只允许一个实例，否则两个进程会争抢 socket 文件和数据库。
@@ -141,18 +156,59 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
     let db = Arc::new(Db::open(&paths.db)?);
     let auth = Arc::new(ServerAuth::new(db.clone()));
     let events = Arc::new(EventLog::new(db.clone()));
+    let setting = |key: &str| sujinn_core::settings::effective(&db, key).ok().flatten();
+    let bind_text = args
+        .bind
+        .clone()
+        .or_else(|| setting("server.bind"))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let bind: IpAddr = bind_text.parse().context("invalid --bind")?;
+    if !bind.is_loopback() && !args.allow_insecure {
+        anyhow::bail!("非 loopback 的明文监听要显式加 --allow-insecure（--bind {bind}）");
+    }
+    let port = args
+        .port
+        .or_else(|| setting("server.port").and_then(|port| port.parse().ok()))
+        .unwrap_or(8787);
+    let public_url = args
+        .public_url
+        .clone()
+        .or_else(|| setting("server.public_url").filter(|url| !url.trim().is_empty()));
+    let allowed_origins = if !args.allowed_origin.is_empty() {
+        args.allowed_origin.clone()
+    } else {
+        setting("server.allowed_origins")
+            .map(|origins| {
+                origins
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|origin| !origin.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let lead_backend = args
+        .lead
+        .clone()
+        .or_else(|| setting("lead.backend"))
+        .unwrap_or_else(|| "dsh".to_string());
     let options = ServerOptions {
         allow_public: args.allow_public,
-        public_url: args.public_url.clone(),
-        allowed_origins: args.allowed_origin.clone(),
+        public_url,
+        allowed_origins,
         allowed_hosts: args.allowed_host.clone(),
     };
-    // 权限决策器：默认拒绝工作区沙箱之外的权限请求。M6 接入审批策略与用户确认。
-    let decider: Arc<dyn PermissionDecider> = Arc::new(DenyAll);
-    let dsh: Arc<dyn AgentAdapter> =
-        Arc::new(DshAdapter::new(paths.run_dir.join("acp"), decider.clone()));
+    // 审批与权限策略：读类放行、路径限制、命令列表，其余按 approval.policy 决定。
+    let approvals = Arc::new(approval::Approvals::new(db.clone(), events.clone()));
+    if let Err(error) = approvals.expire_stale_permissions() {
+        tracing::warn!("cannot expire stale permission approvals: {error}");
+    }
+    let decider: Arc<dyn PermissionDecider> =
+        Arc::new(policy::PolicyDecider::new(db.clone(), approvals.clone()));
+    let dsh: Arc<dyn AgentAdapter> = Arc::new(DshAdapter::new(paths.run_dir.join("acp"), decider));
     let stub: Arc<dyn AgentAdapter> = Arc::new(StubAdapter);
-    let lead_adapter: Arc<dyn AgentAdapter> = match args.lead.as_str() {
+    let lead_adapter: Arc<dyn AgentAdapter> = match lead_backend.as_str() {
         "stub" => stub.clone(),
         "dsh" => {
             let status = dsh.detect().await;
@@ -175,6 +231,7 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
             "--no-unix: the lead's MCP server connects over the Unix socket and will not work"
         );
     }
+    let secrets = Arc::new(Secrets::for_home(&paths.home));
     let memory = Arc::new(Memory::new(&paths, db.clone(), events.clone()));
     let lead = lead::Lead::spawn(
         lead_adapter,
@@ -182,8 +239,10 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
         db.clone(),
         events.clone(),
         memory.clone(),
+        secrets.clone(),
         mcp,
     );
+    approvals.attach_lead(lead.clone());
     let adapters = Arc::new(Adapters::new(vec![stub.clone(), dsh.clone()]));
     let orchestrator = orchestrator::Orchestrator::spawn(
         paths.clone(),
@@ -192,6 +251,8 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
         adapters,
         lead.clone(),
         memory.clone(),
+        approvals.clone(),
+        secrets.clone(),
     );
     // 记忆整合的后台检查：是否到 30 条用户消息或空闲 3 小时由 Memory 自己判断。
     let consolidator = memory.clone();
@@ -214,9 +275,11 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
         lead,
         orchestrator,
         memory,
+        approvals,
+        secrets,
     ));
 
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind, args.port)).await?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind, port)).await?;
     let local = listener.local_addr()?;
     state.set_listen(local);
 
@@ -328,6 +391,53 @@ fn lead_mcp_config(paths: &Paths, agent_token: &str) -> Option<McpServerConfig> 
         args: vec![],
         env,
     })
+}
+
+fn secret(home: Option<&Path>, action: SecretAction) -> anyhow::Result<()> {
+    let paths = Paths::resolve(home)?;
+    let secrets = Secrets::for_home(&paths.home);
+    match action {
+        SecretAction::Set { name } => {
+            use std::io::Read;
+            let mut value = String::new();
+            std::io::stdin().read_to_string(&mut value)?;
+            secrets.set(&name, &value)?;
+            println!("已保存密钥 {name}");
+        }
+        SecretAction::List => {
+            for (name, set, source) in secrets.statuses(None)? {
+                println!(
+                    "{}  {}  {}",
+                    name,
+                    if set { "set" } else { "unset" },
+                    source
+                );
+            }
+        }
+        SecretAction::Status { names } => {
+            let names = if names.is_empty() {
+                None
+            } else {
+                Some(names.as_slice())
+            };
+            for (name, set, source) in secrets.statuses(names)? {
+                println!(
+                    "{}  {}  {}",
+                    name,
+                    if set { "set" } else { "unset" },
+                    source
+                );
+            }
+        }
+        SecretAction::Remove { name } => {
+            if secrets.remove(&name)? {
+                println!("已删除密钥 {name}");
+            } else {
+                println!("没有密钥 {name}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn admin_store(home: Option<&Path>) -> anyhow::Result<(Paths, AuthStore)> {

@@ -2,6 +2,7 @@
 //!
 //! 这一层不依赖 HTTP 或具体进程，任何服务端或工具都能用。
 
+pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod idem;
 pub mod lock;
 pub mod memory;
 pub mod messages;
+pub mod secrets;
 pub mod settings;
 pub mod workspace;
 
@@ -22,6 +24,7 @@ pub use db::Db;
 pub use error::{CoreError, Result};
 pub use events::EventLog;
 pub use lock::InstanceLock;
+pub use secrets::Secrets;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

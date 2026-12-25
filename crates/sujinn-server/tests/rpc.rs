@@ -43,6 +43,9 @@ impl Server {
     }
 
     fn start_with(home: &Path, extra: &[&str], envs: &[(&str, &str)]) -> Self {
+        // 大部分集成测试不关心审批闸门；默认 auto、危险动作不拦。需要测试审批的用例
+        // 在启动前用 configure_home 设置 approval.policy / approval.dangerous_actions。
+        default_test_settings(home);
         let mut command = Command::new(env!("CARGO_BIN_EXE_sujinnd"));
         command.args([
             "serve",
@@ -102,6 +105,24 @@ fn configure_home(home: &Path, settings: &[(&str, &str)]) {
     let db = sujinn_core::Db::open(&paths.db).unwrap();
     for (key, value) in settings {
         sujinn_core::settings::set(&db, key, value, "test").unwrap();
+    }
+}
+
+fn default_test_settings(home: &Path) {
+    let paths = sujinn_core::Paths::resolve(Some(home)).unwrap();
+    std::fs::create_dir_all(&paths.home).unwrap();
+    let db = sujinn_core::Db::open(&paths.db).unwrap();
+    if sujinn_core::settings::get(&db, "approval.policy")
+        .unwrap()
+        .is_none()
+    {
+        sujinn_core::settings::set(&db, "approval.policy", "auto", "test").unwrap();
+    }
+    if sujinn_core::settings::get(&db, "approval.dangerous_actions")
+        .unwrap()
+        .is_none()
+    {
+        sujinn_core::settings::set(&db, "approval.dangerous_actions", "", "test").unwrap();
     }
 }
 
@@ -2971,4 +2992,548 @@ printf '%s\n' '{"history_entry":"讨论了记忆系统的层级和写入时机�
     let again = request(&mut ws, 5, MEMORY_CONSOLIDATE, json!({ "mode": "idle" })).await;
     let again: MemoryConsolidateResult = serde_json::from_value(again.r.unwrap()).unwrap();
     assert!(!again.ran, "{again:?}");
+}
+
+// ── M6：设置、审批、预算与停滞 ────────────────────────────────────────
+
+async fn wait_for_approval(
+    ws: &mut Ws,
+    task_id: &str,
+    kind: &str,
+) -> sujinn_proto::methods::Approval {
+    for i in 0..200 {
+        let response = request(
+            ws,
+            3000 + i,
+            APPROVALS_LIST,
+            json!({ "status": "pending", "task_id": task_id }),
+        )
+        .await;
+        let listed: ApprovalListResult = serde_json::from_value(response.r.unwrap()).unwrap();
+        if let Some(approval) = listed.approvals.into_iter().find(|a| a.kind == kind) {
+            return approval;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no pending {kind} approval for task {task_id}");
+}
+
+#[tokio::test]
+async fn settings_audit_secrets_and_backends_rpc() {
+    let server = Server::start();
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let (mut event_ws, _) = connect_ws(&server, &server.auth_token).await;
+    let subscription = subscribe(&mut event_ws, 1, json!({ "since": 0 })).await;
+
+    let got = request(
+        &mut ws,
+        1,
+        SETTINGS_GET,
+        json!({ "keys": ["approval.policy", "limits.max_attempts"] }),
+    )
+    .await;
+    assert!(got.ok, "{got:?}");
+    let got: SettingsGetResult = serde_json::from_value(got.r.unwrap()).unwrap();
+    assert_eq!(got.settings.len(), 2);
+    let policy = got
+        .settings
+        .iter()
+        .find(|item| item.key == "approval.policy")
+        .unwrap();
+    assert_eq!(policy.value, "auto");
+    assert_eq!(policy.default.as_deref(), Some("plan"));
+    assert_eq!(policy.updated_by.as_deref(), Some("test"));
+    let attempts = got
+        .settings
+        .iter()
+        .find(|item| item.key == "limits.max_attempts")
+        .unwrap();
+    assert_eq!(attempts.value, "2");
+    assert!(attempts.updated_at.is_none());
+
+    let set = request(
+        &mut ws,
+        2,
+        SETTINGS_SET,
+        json!({ "key": "limits.max_attempts", "value": "3" }),
+    )
+    .await;
+    assert!(set.ok, "{set:?}");
+    let set: SettingsSetResult = serde_json::from_value(set.r.unwrap()).unwrap();
+    assert_eq!(set.value.as_deref(), Some("3"));
+    assert_eq!(set.default.as_deref(), Some("2"));
+
+    let invalid = request(
+        &mut ws,
+        3,
+        SETTINGS_SET,
+        json!({ "key": "approval.policy", "value": "sometimes" }),
+    )
+    .await;
+    assert_eq!(invalid.e.unwrap().code, "invalid_params");
+    let unknown = request(
+        &mut ws,
+        4,
+        SETTINGS_SET,
+        json!({ "key": "nope.nothing", "value": "x" }),
+    )
+    .await;
+    assert_eq!(unknown.e.unwrap().code, "invalid_params");
+
+    // settings.changed 事件。
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match next_frame(&mut event_ws).await {
+                Frame::Ev(event) if event.k == KIND_SETTINGS_CHANGED => return event,
+                Frame::Ev(_) | Frame::Res(_) => continue,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("settings.changed event");
+    assert_eq!(event.d["key"], "limits.max_attempts");
+    let unsubscribed = request(
+        &mut event_ws,
+        9,
+        EVENTS_UNSUBSCRIBE,
+        json!({ "subscription_id": subscription.subscription_id }),
+    )
+    .await;
+    assert!(unsubscribed.ok);
+
+    let restored = request(
+        &mut ws,
+        5,
+        SETTINGS_SET,
+        json!({ "key": "limits.max_attempts" }),
+    )
+    .await;
+    let restored: SettingsSetResult = serde_json::from_value(restored.r.unwrap()).unwrap();
+    assert_eq!(restored.value.as_deref(), Some("2"));
+    assert_eq!(restored.previous.as_deref(), Some("3"));
+
+    let audit = request(
+        &mut ws,
+        6,
+        AUDIT_LIST,
+        json!({ "action": "settings.set", "limit": 10 }),
+    )
+    .await;
+    let audit: AuditListResult = serde_json::from_value(audit.r.unwrap()).unwrap();
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|entry| entry.target.as_deref() == Some("limits.max_attempts"))
+    );
+
+    let secret_dir = server.home.join("secrets");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("DEEPSEEK_API_KEY"), "sk-test").unwrap();
+    let statuses = request(
+        &mut ws,
+        7,
+        SECRETS_STATUS,
+        json!({ "names": ["DEEPSEEK_API_KEY", "OTHER_KEY"] }),
+    )
+    .await;
+    let statuses: SecretsStatusResult = serde_json::from_value(statuses.r.unwrap()).unwrap();
+    assert_eq!(statuses.secrets[0].name, "DEEPSEEK_API_KEY");
+    assert!(statuses.secrets[0].set);
+    assert_eq!(statuses.secrets[0].source, "file");
+    assert!(!statuses.secrets[1].set);
+    // 响应里没有密钥值。
+    assert!(!format!("{statuses:?}").contains("sk-test"));
+
+    let backends = request(&mut ws, 8, BACKENDS_STATUS, Value::Null).await;
+    let backends: BackendsStatusResult = serde_json::from_value(backends.r.unwrap()).unwrap();
+    assert!(
+        backends
+            .backends
+            .iter()
+            .any(|b| b.id == "stub" && b.available)
+    );
+}
+
+#[tokio::test]
+async fn plan_approval_holds_tasks_in_draft_until_resolved() {
+    let home = tempfile::tempdir().unwrap();
+    configure_home(home.path(), &[("approval.policy", "plan")]);
+    let server = Server::start_with(home.path(), &[], &[]);
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let project = tempfile::tempdir().unwrap();
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+
+    let created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "需要批准的任务").await;
+    assert_eq!(created.task.status, "draft", "{created:?}");
+    let approval = created.approval.clone().expect("a plan approval");
+    assert_eq!(approval.kind, "task_plan");
+    assert_eq!(approval.status, "pending");
+    assert_eq!(
+        request(&mut ws, 3, TASKS_GET, json!({ "task_id": created.task.id }))
+            .await
+            .r
+            .map(|value| serde_json::from_value::<TaskDetail>(value)
+                .unwrap()
+                .task
+                .status),
+        Some("draft".to_string())
+    );
+
+    let resolved = request(
+        &mut ws,
+        4,
+        APPROVALS_RESOLVE,
+        json!({ "approval_id": approval.id, "approved": true }),
+    )
+    .await;
+    assert!(resolved.ok, "{resolved:?}");
+    let resolved: ApprovalResolveResult = serde_json::from_value(resolved.r.unwrap()).unwrap();
+    assert_eq!(resolved.approval.status, "approved");
+    assert_eq!(resolved.task.unwrap().status, "active");
+    let subtask_id = created.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &created.task.id, &subtask_id, "awaiting_review").await;
+
+    // 拒绝：任务取消，审批状态 rejected。
+    let rejected = create_simple_task(&mut ws, 5, &bot.id, project.path(), "会被拒绝的任务").await;
+    let approval = rejected.approval.clone().unwrap();
+    let resolved = request(
+        &mut ws,
+        6,
+        APPROVALS_RESOLVE,
+        json!({ "approval_id": approval.id, "approved": false, "reason": "不做" }),
+    )
+    .await;
+    assert!(resolved.ok, "{resolved:?}");
+    let resolved: ApprovalResolveResult = serde_json::from_value(resolved.r.unwrap()).unwrap();
+    assert_eq!(resolved.approval.status, "rejected");
+    assert_eq!(resolved.task.unwrap().status, "cancelled");
+    let detail = request(
+        &mut ws,
+        7,
+        TASKS_GET,
+        json!({ "task_id": rejected.task.id }),
+    )
+    .await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert!(
+        detail
+            .subtasks
+            .iter()
+            .all(|subtask| subtask.status == "cancelled")
+    );
+
+    // 已经处理过的审批不能再次处理。
+    let again = request(
+        &mut ws,
+        8,
+        APPROVALS_RESOLVE,
+        json!({ "approval_id": approval.id, "approved": true }),
+    )
+    .await;
+    assert_eq!(again.e.unwrap().code, "invalid_params");
+    let audit = request(
+        &mut ws,
+        9,
+        AUDIT_LIST,
+        json!({ "action": "approvals.resolve", "limit": 10 }),
+    )
+    .await;
+    let audit: AuditListResult = serde_json::from_value(audit.r.unwrap()).unwrap();
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|entry| entry.target.as_deref() == Some(approval.id.as_str()))
+    );
+
+    // 还没批准的 draft 任务可以直接取消，待处理审批也随之取消。
+    let draft = create_simple_task(&mut ws, 10, &bot.id, project.path(), "取消草稿任务").await;
+    let draft_approval = draft.approval.clone().unwrap();
+    let cancelled = request(
+        &mut ws,
+        11,
+        TASKS_CANCEL,
+        json!({ "task_id": draft.task.id }),
+    )
+    .await;
+    assert!(cancelled.ok, "{cancelled:?}");
+    let cancelled: TaskDetail = serde_json::from_value(cancelled.r.unwrap()).unwrap();
+    assert_eq!(cancelled.task.status, "cancelled");
+    let listed = request(
+        &mut ws,
+        12,
+        APPROVALS_LIST,
+        json!({ "status": "pending", "task_id": draft.task.id }),
+    )
+    .await;
+    let listed: ApprovalListResult = serde_json::from_value(listed.r.unwrap()).unwrap();
+    assert!(listed.approvals.is_empty());
+    let listed = request(
+        &mut ws,
+        13,
+        APPROVALS_LIST,
+        json!({ "task_id": draft.task.id }),
+    )
+    .await;
+    let listed: ApprovalListResult = serde_json::from_value(listed.r.unwrap()).unwrap();
+    assert_eq!(listed.approvals[0].id, draft_approval.id);
+    assert_eq!(listed.approvals[0].status, "cancelled");
+
+    // 改草稿任务的计划不能让任务绕过审批；会换一个新的计划审批。
+    let draft = create_simple_task(&mut ws, 14, &bot.id, project.path(), "改计划的任务").await;
+    let old_approval = draft.approval.clone().unwrap();
+    let updated = request(
+        &mut ws,
+        15,
+        TASKS_UPDATE_PLAN,
+        json!({
+            "task_id": draft.task.id,
+            "subtasks": [{
+                "title": "新步骤",
+                "description": "新的说明",
+                "acceptance": "新的验收",
+                "bot_id": bot.id,
+            }],
+        }),
+    )
+    .await;
+    assert!(updated.ok, "{updated:?}");
+    let updated: TaskDetail = serde_json::from_value(updated.r.unwrap()).unwrap();
+    assert_eq!(updated.task.status, "draft");
+    let listed = request(
+        &mut ws,
+        16,
+        APPROVALS_LIST,
+        json!({ "status": "pending", "task_id": draft.task.id }),
+    )
+    .await;
+    let listed: ApprovalListResult = serde_json::from_value(listed.r.unwrap()).unwrap();
+    assert_eq!(listed.approvals.len(), 1);
+    assert_ne!(listed.approvals[0].id, old_approval.id);
+}
+
+#[tokio::test]
+async fn step_policy_requires_approval_before_the_first_dispatch() {
+    let home = tempfile::tempdir().unwrap();
+    configure_home(home.path(), &[("approval.policy", "step")]);
+    let server = Server::start_with(home.path(), &[], &[]);
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let project = tempfile::tempdir().unwrap();
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "逐步批准").await;
+    assert_eq!(created.task.status, "active");
+    assert!(created.approval.is_none());
+    let approval = wait_for_approval(&mut ws, &created.task.id, "subtask_step").await;
+    let detail = request(&mut ws, 3, TASKS_GET, json!({ "task_id": created.task.id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert_eq!(detail.subtasks[0].status, "awaiting_approval");
+
+    let resolved = request(
+        &mut ws,
+        4,
+        APPROVALS_RESOLVE,
+        json!({ "approval_id": approval.id, "approved": true }),
+    )
+    .await;
+    assert!(resolved.ok, "{resolved:?}");
+    let resolved: ApprovalResolveResult = serde_json::from_value(resolved.r.unwrap()).unwrap();
+    assert_eq!(resolved.subtask.unwrap().status, "ready");
+    let subtask_id = created.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &created.task.id, &subtask_id, "awaiting_review").await;
+
+    // 拒绝一个子任务：子任务失败，任务不会被取消。
+    let second = create_simple_task(&mut ws, 5, &bot.id, project.path(), "被拒绝的子任务").await;
+    let approval = wait_for_approval(&mut ws, &second.task.id, "subtask_step").await;
+    let resolved = request(
+        &mut ws,
+        6,
+        APPROVALS_RESOLVE,
+        json!({ "approval_id": approval.id, "approved": false, "reason": "先不做" }),
+    )
+    .await;
+    assert!(resolved.ok, "{resolved:?}");
+    let detail = request(&mut ws, 7, TASKS_GET, json!({ "task_id": second.task.id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert_eq!(detail.subtasks[0].status, "failed");
+    assert_eq!(detail.task.status, "active");
+}
+
+#[tokio::test]
+async fn dangerous_merge_waits_for_approval_then_performs_the_merge() {
+    let home = tempfile::tempdir().unwrap();
+    configure_home(
+        home.path(),
+        &[
+            ("approval.policy", "auto"),
+            ("approval.dangerous_actions", "merge"),
+        ],
+    );
+    let server = Server::start_with(home.path(), &[], &[]);
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let project = tempfile::tempdir().unwrap();
+    init_git_repo(project.path());
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "合并审批").await;
+    let subtask_id = created.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &created.task.id, &subtask_id, "awaiting_review").await;
+    let accepted = request(
+        &mut ws,
+        3,
+        SUBTASKS_ACCEPT,
+        json!({ "subtask_id": subtask_id }),
+    )
+    .await;
+    assert!(accepted.ok, "{accepted:?}");
+    let accepted: SubtaskResult = serde_json::from_value(accepted.r.unwrap()).unwrap();
+    assert_eq!(accepted.task.unwrap().status, "awaiting_merge");
+
+    let merge = request(
+        &mut ws,
+        4,
+        TASKS_MERGE,
+        json!({ "task_id": created.task.id, "action": "merge" }),
+    )
+    .await;
+    assert!(merge.ok, "{merge:?}");
+    let merge: TaskMergeResult = serde_json::from_value(merge.r.unwrap()).unwrap();
+    assert!(!merge.merged);
+    assert_eq!(merge.task.status, "awaiting_merge");
+    let approval = merge.approval.expect("merge approval");
+    assert_eq!(approval.kind, "merge");
+
+    // 审批前没有合并。
+    assert_eq!(
+        git_ok(project.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    let resolved = request(
+        &mut ws,
+        5,
+        APPROVALS_RESOLVE,
+        json!({ "approval_id": approval.id, "approved": true }),
+    )
+    .await;
+    assert!(resolved.ok, "{resolved:?}");
+    let resolved: ApprovalResolveResult = serde_json::from_value(resolved.r.unwrap()).unwrap();
+    assert_eq!(resolved.task.unwrap().status, "done");
+    let detail = request(&mut ws, 6, TASKS_GET, json!({ "task_id": created.task.id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert_eq!(detail.task.status, "done");
+    assert!(detail.task.merged_at.is_some());
+}
+
+#[tokio::test]
+async fn file_secrets_are_injected_into_the_lead_and_worker_processes() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start_with(
+        home.path(),
+        &[],
+        &[("SUJINN_STUB_ECHO_ENV", "DEEPSEEK_API_KEY")],
+    );
+    std::fs::create_dir_all(home.path().join("secrets")).unwrap();
+    std::fs::write(home.path().join("secrets/DEEPSEEK_API_KEY"), "sk-secret").unwrap();
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+
+    let sent = request(&mut ws, 1, CHAT_SEND, json!({ "text": "你好" })).await;
+    assert!(sent.ok, "{sent:?}");
+    let messages = wait_for_messages(&mut ws, 2, 2).await;
+    assert!(
+        messages[1]
+            .content
+            .contains("[env DEEPSEEK_API_KEY=sk-secret]"),
+        "{}",
+        messages[1].content
+    );
+
+    let project = tempfile::tempdir().unwrap();
+    let bot = create_stub_bot(&mut ws, 4, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 5, &bot.id, project.path(), "读取密钥").await;
+    let subtask_id = created.subtasks[0].id.clone();
+    let detail =
+        wait_for_one_subtask(&mut ws, &created.task.id, &subtask_id, "awaiting_review").await;
+    let result = detail.subtasks[0].result.as_deref().unwrap_or("");
+    assert!(
+        result.contains("[env DEEPSEEK_API_KEY=sk-secret]"),
+        "{result}"
+    );
+}
+
+async fn wait_for_event(ws: &mut Ws, kind: &str, timeout: Duration) -> Event {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match next_frame(ws).await {
+                Frame::Ev(event) if event.k == kind => return event,
+                Frame::Ev(_) | Frame::Res(_) => continue,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {kind}"))
+}
+
+#[tokio::test]
+async fn daily_budget_stops_dispatching_after_tokens_are_used() {
+    let home = tempfile::tempdir().unwrap();
+    configure_home(home.path(), &[("budget.daily_tokens", "1000")]);
+    let server = Server::start_with(home.path(), &[], &[("SUJINN_STUB_TOKENS", "1000")]);
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let (mut event_ws, _) = connect_ws(&server, &server.auth_token).await;
+    let _subscription = subscribe(&mut event_ws, 1, json!({ "since": 0 })).await;
+    let project = tempfile::tempdir().unwrap();
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let first = create_simple_task(&mut ws, 2, &bot.id, project.path(), "先用掉预算").await;
+    let subtask_id = first.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &first.task.id, &subtask_id, "awaiting_review").await;
+
+    let event = wait_for_event(&mut event_ws, KIND_BUDGET_EXCEEDED, Duration::from_secs(10)).await;
+    assert_eq!(event.d["scope"], "daily");
+    assert_eq!(event.d["limit"], 1000);
+
+    // 新任务不会派发。
+    let second = create_simple_task(&mut ws, 3, &bot.id, project.path(), "超预算后的任务").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let detail = request(&mut ws, 4, TASKS_GET, json!({ "task_id": second.task.id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert_eq!(detail.subtasks[0].status, "pending");
+}
+
+#[tokio::test]
+async fn stalled_worker_emits_a_warning() {
+    let home = tempfile::tempdir().unwrap();
+    configure_home(
+        home.path(),
+        &[
+            ("limits.stall_warn_secs", "1"),
+            ("limits.stall_kill_secs", "10"),
+        ],
+    );
+    let server = Server::start_with(home.path(), &[], &[("SUJINN_STUB_DELAY_MS", "5000")]);
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let (mut event_ws, _) = connect_ws(&server, &server.auth_token).await;
+    let _subscription = subscribe(&mut event_ws, 1, json!({ "since": 0 })).await;
+    let project = tempfile::tempdir().unwrap();
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let _created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "慢任务").await;
+
+    let event = wait_for_event(&mut event_ws, KIND_STALL_WARNING, Duration::from_secs(8)).await;
+    assert_eq!(event.d["phase"], "warning");
+    assert!(event.d["idle_secs"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn auto_accept_marks_a_finished_subtask_done_without_lead_review() {
+    let home = tempfile::tempdir().unwrap();
+    configure_home(home.path(), &[("approval.auto_accept", "true")]);
+    let server = Server::start_with(home.path(), &[], &[]);
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let project = tempfile::tempdir().unwrap();
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "自动验收").await;
+    let subtask_id = created.subtasks[0].id.clone();
+    let detail = wait_for_one_subtask(&mut ws, &created.task.id, &subtask_id, "done").await;
+    assert_eq!(detail.task.status, "done");
+    assert_eq!(detail.subtasks[0].status, "done");
 }

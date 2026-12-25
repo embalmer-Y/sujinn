@@ -472,6 +472,7 @@ impl Memory {
                     "never",
                     "-",
                 ])
+                .envs(self.secrets.environment().unwrap_or_default())
                 .current_dir(&work_dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

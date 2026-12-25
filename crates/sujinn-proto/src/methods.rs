@@ -14,6 +14,13 @@ pub const PAIRING_EXCHANGE_TICKET: &str = "pairing.exchangeTicket";
 pub const AUTH_WHOAMI: &str = "auth.whoami";
 pub const AUTH_LIST_DEVICES: &str = "auth.listDevices";
 pub const AUTH_REVOKE_DEVICE: &str = "auth.revokeDevice";
+pub const SETTINGS_GET: &str = "settings.get";
+pub const SETTINGS_SET: &str = "settings.set";
+pub const SECRETS_STATUS: &str = "secrets.status";
+pub const BACKENDS_STATUS: &str = "backends.status";
+pub const AUDIT_LIST: &str = "audit.list";
+pub const APPROVALS_LIST: &str = "approvals.list";
+pub const APPROVALS_RESOLVE: &str = "approvals.resolve";
 
 pub const KIND_CHAT_USER_MESSAGE: &str = "chat.user_message";
 pub const KIND_CHAT_LEAD_MESSAGE: &str = "chat.lead_message";
@@ -216,6 +223,11 @@ pub const KIND_SUBTASK_FINISHED: &str = "subtask.finished";
 pub const KIND_SUBTASK_FAILED: &str = "subtask.failed";
 /// 任务的全部子任务都验收通过。
 pub const KIND_TASK_ALL_DONE: &str = "task.all_done";
+pub const KIND_APPROVAL_CREATED: &str = "approval.created";
+pub const KIND_APPROVAL_RESOLVED: &str = "approval.resolved";
+pub const KIND_SETTINGS_CHANGED: &str = "settings.changed";
+pub const KIND_BUDGET_EXCEEDED: &str = "budget.exceeded";
+pub const KIND_STALL_WARNING: &str = "stall.warning";
 
 // ── M4：项目、worktree 与合并 ──────────────────────────────────────────
 
@@ -333,6 +345,9 @@ pub struct TaskMergeResult {
     pub merged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// 需要用户审批时返回待处理的审批（例如危险动作 merge）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
 }
 
 /// 一个长期存在的 Bot。
@@ -518,6 +533,9 @@ pub struct TaskCreateParams {
 pub struct TaskCreateResult {
     pub task: Task,
     pub subtasks: Vec<Subtask>,
+    /// `approval.policy=plan` 时，任务停在 draft，等这个审批通过后才开始。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -788,4 +806,168 @@ pub struct MemoryConsolidateResult {
     pub lessons_written: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_entry: Option<String>,
+}
+
+// ── M6：设置、审计、密钥与审批 ────────────────────────────────────────
+
+/// 一项设置。`value` 是生效值；`default` 是代码里的默认值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingItem {
+    pub key: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsGetParams {
+    /// 只取这些键；与 `prefix` 可同时给。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// 按前缀过滤（例如 `memory.`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsGetResult {
+    pub settings: Vec<SettingItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsSetParams {
+    pub key: String,
+    /// 省略或 null 表示恢复默认（删除数据库里的覆盖值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsSetResult {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditListResult {
+    pub entries: Vec<AuditEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecretsStatusParams {
+    /// 检查这些名字；省略时列出文件里有记录的密钥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecretStatus {
+    pub name: String,
+    pub set: bool,
+    /// `file`、`env` 或 `none`。不返回密钥值。
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecretsStatusResult {
+    pub secrets: Vec<SecretStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackendsStatusResult {
+    pub backends: Vec<BackendStatus>,
+}
+
+/// 一个待审批的决定。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: String,
+    /// `task_plan`、`subtask_step`、`permission` 或 `merge`。
+    pub kind: String,
+    /// `pending`、`approved`、`rejected`、`expired` 或 `cancelled`。
+    pub status: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_id: Option<String>,
+    /// 审批的具体内容（任务计划、子任务、权限请求或合并参数）。
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    /// `approved`、`rejected` 或 `expired`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalListResult {
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalResolveParams {
+    pub approval_id: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalResolveResult {
+    pub approval: Approval,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<Task>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask: Option<Subtask>,
 }

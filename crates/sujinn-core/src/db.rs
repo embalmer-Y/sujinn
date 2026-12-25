@@ -209,6 +209,29 @@ const MIGRATIONS: &[(i64, &str)] = &[
         );
         "#,
     ),
+    (
+        8,
+        r#"
+        CREATE TABLE approvals (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail TEXT,
+            task_id TEXT,
+            subtask_id TEXT,
+            payload TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            resolved_at INTEGER,
+            resolved_by TEXT,
+            decision TEXT,
+            reason TEXT
+        );
+        CREATE INDEX approvals_status ON approvals(status, created_at);
+        ALTER TABLE attempts ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE subtasks ADD COLUMN step_approved INTEGER NOT NULL DEFAULT 0;
+        "#,
+    ),
 ];
 
 /// SQLite 封装。一个连接加一把锁：查询都很小，够用；写操作由调用方串行化。
@@ -320,20 +343,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sujinn.db");
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
         let tables: i64 = db
             .with(|conn| {
                 Ok(conn.query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('events','messages','settings','audit','devices','pairing_offers','bots','tasks','subtasks','attempts','projects','memory_semantic','memory_episodic','memory_meta','memory_fts')",
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('events','messages','settings','audit','devices','pairing_offers','bots','tasks','subtasks','attempts','projects','memory_semantic','memory_episodic','memory_meta','memory_fts','approvals')",
                     [],
                     |row| row.get(0),
                 )?)
             })
             .unwrap();
-        assert_eq!(tables, 15);
+        assert_eq!(tables, 16);
     }
 
     #[test]

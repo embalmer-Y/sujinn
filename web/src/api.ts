@@ -117,6 +117,22 @@ export interface TaskDetail {
   subtasks: Subtask[]
 }
 
+export interface Approval {
+  id: string
+  kind: string
+  status: string
+  title: string
+  detail?: string
+  task_id?: string
+  subtask_id?: string
+  payload: any
+  created_at: number
+  resolved_at?: number
+  resolved_by?: string
+  decision?: string
+  reason?: string
+}
+
 export interface RpcErrorShape {
   code: string
   message: string

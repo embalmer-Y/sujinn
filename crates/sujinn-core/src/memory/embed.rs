@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{Db, settings};
+use crate::{Db, Secrets, settings};
 
 /// 查询侧指令；按设计 §11 加到查询嵌入前面。设置成空或 `off` 可以关闭。
 pub const DEFAULT_QUERY_INSTRUCTION: &str =
@@ -37,16 +37,11 @@ pub struct Embedder {
     client: reqwest::Client,
     warned_local: AtomicBool,
     last_failure: Mutex<Option<Instant>>,
-}
-
-impl Default for Embedder {
-    fn default() -> Self {
-        Self::new()
-    }
+    secrets: Secrets,
 }
 
 impl Embedder {
-    pub fn new() -> Self {
+    pub fn new(secrets: Secrets) -> Self {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
@@ -55,6 +50,7 @@ impl Embedder {
             client,
             warned_local: AtomicBool::new(false),
             last_failure: Mutex::new(None),
+            secrets,
         }
     }
 
@@ -173,7 +169,7 @@ impl Embedder {
         }
         let model = Self::setting(db, "memory.embedding_api_model")
             .ok_or_else(|| "memory.embedding_api_model is not set".to_string())?;
-        let key = std::env::var("SUJINN_MEMORY_EMBEDDING_API_KEY").ok();
+        let key = self.secrets.get("MEMORY_EMBEDDING_API_KEY").ok().flatten();
         let mut request = self.client.post(&url).json(&json!({
             "model": model,
             "input": text,

@@ -20,6 +20,8 @@ M4 已完成：git 仓库项目的每个任务在独立 worktree 和分支里执
 
 M5 已完成：六层记忆——偏好（`preferences.md`）、项目（`projects.md`）、近期历史（`history/*.md`）、语义事实、情景片段和教训。语义/情景/教训存 SQLite（迁移 7），写入前做提示注入筛查；检索支持关键词回退、向量混合检索、情景衰减和 MMR，以及 jieba 预分词的 FTS5。每 30 条用户消息和空闲 3 小时各触发一次整合（一次 DSH 无头调用，要求 JSON），首轮/子任务开始/每轮增量注入记忆。新增 `memory.*` RPC、MCP 工具和 `sujinn memory` 命令。
 
+M6 已完成：设置（`settings.get/set`，带审计和 `settings.changed`）、审计列表、密钥状态和 `sujinnd secret`、后端状态；审批系统（任务计划、step 子任务、危险合并/丢弃、权限请求）和权限策略（读类放行、工作区路径限制、命令允许/拒绝列表、审批超时）；token 预算、停滞告警/中止；Web 待审批卡片；systemd 单元和 Dockerfile。默认审批策略是 `plan`：新任务先停在 `draft`，用户确认后才开始。
+
 ## 构建与运行
 
 需要 Rust 工具链和 C 编译器（rusqlite 内置 SQLite）。
@@ -49,6 +51,16 @@ cargo run -p sujinn-cli -- memory lesson "回答先给结论" --negative "不要
 cargo run -p sujinn-cli -- memory forget --query "回复风格"
 cargo run -p sujinn-cli -- memory consolidate
 
+# 设置、审批、审计和密钥状态
+cargo run -p sujinn-cli -- settings list
+cargo run -p sujinn-cli -- settings set approval.policy auto
+cargo run -p sujinn-cli -- approvals list --status pending
+cargo run -p sujinn-cli -- approvals resolve <approval-id> approve
+cargo run -p sujinn-cli -- audit list --action settings.set
+cargo run -p sujinn-cli -- secrets DEEPSEEK_API_KEY
+# 在服务端机器上保存密钥（从 stdin 读，不经过会话）
+echo -n 'sk-...' | sujinnd secret set DEEPSEEK_API_KEY
+
 # 远程设备：先在服务端生成配对链接，再在客户端换票
 cargo run -p sujinn-server -- pair
 cargo run -p sujinn-cli -- pair 'sujinn://pair?endpoint=ws://host:8787/rpc&ticket=...'
@@ -77,6 +89,8 @@ cd web && pnpm install && pnpm build
 | `task_diff` `task_merge` | 查看隔离分支的改动；合并、保留分支或丢弃（merge / keep / discard） |
 | `subtask_get` `subtask_accept` `subtask_retry` `subtask_send` | 查看、验收通过、退回重做、补充要求 |
 | `memory_recall` `memory_write` `memory_lessons_add` `memory_list` `memory_forget` | 检索、写入语义事实、添加教训、查看或遗忘长期记忆 |
+| `settings_get` `settings_set` `secrets_status` `backends_status` `audit_list` | 查看/修改设置、检查密钥和后端、查审计 |
+| `approval_list` `approval_resolve` | 查看审批；用户明确同意或拒绝后记录决定 |
 
 说明：M3 的任务创建后立即派发（审批闸门在 M6）；子任务在任务的 `cwd` 里直接执行（worktree 隔离在 M4）；主 Bot 和 worker 的 DSH 权限请求默认拒绝，等 M6 接入策略引擎。主 Bot 调 `task_create` 时 `complexity` 必填，系统按复杂度表校验（协议字段对旧客户端保持可选）；失败的子任务会自动重试，次数用 `limits.max_attempts` 配置（默认 2，含第一次）。
 
@@ -95,3 +109,13 @@ sqlite3 "$SUJINN_HOME/sujinn.db" "INSERT OR REPLACE INTO settings (key,value,upd
 设置也可以直接写 `settings` 表（要有 `sqlite3` 命令；服务端还没有 `settings.set` 的 RPC，M6 会提供带审计的设置接口）。`api` 提供者读 `SUJINN_MEMORY_EMBEDDING_API_KEY`（或启动 sujinnd 时注入环境变量），`memory.embedding_api_url`、`memory.embedding_api_model` 指定地址和模型；`ollama` 用 `memory.ollama_url`、`memory.ollama_model`（默认 `http://127.0.0.1:11434`、`qwen3-embedding:0.6b`）。嵌入失败会自动降级为关键词检索，不会阻塞对话。
 
 整合的后台检查每 60 秒跑一次：待整合用户消息达到 `memory.consolidate_every_messages`（默认 30）时整合偏好、项目、语义；空闲达到 `memory.idle_consolidate_secs`（默认 3 小时）时整合历史、情景和隐含教训。整合使用 `dsh --profile headless --permission-mode read-only --approval-policy never`；没有 DSH 或没有模型密钥时只记录错误、游标不前进。`SUJINN_DSH_BIN` 可指定 dsh 路径；`sujinn memory consolidate` 可手动触发。
+
+## 设置、审批与安全
+
+- 默认 `approval.policy=plan`：`tasks.create` 返回的状态是 `draft`，同时返回一个 `task_plan` 审批；批准确认后任务才 `active`。`step` 策略下每个子任务第一次派发前有 `subtask_step` 审批；`auto` 不拦计划。`approval.auto_accept=true` 时 worker 正常结束会自动验收。
+- 危险动作默认要审批：`approval.dangerous_actions` 默认只含 `merge`，所以 `tasks.merge` 先返回待处理的 `merge` 审批（`merged=false`），批准后才真正合并；`tasks.merge` 的 `discard` 在列表里写了 `delete` 时也要审批。
+- 权限请求走策略引擎：读类工具和 `WebFetch`/`WebSearch` 放行；`write/edit/delete/move` 必须在工作区内；Bash 命中拒绝列表直接拒绝，命中允许列表放行，其他按 `approval.policy` 决定（`auto` 放行，`plan`/`step` 发审批并等 `approval.permission_timeout_secs`，默认 600 秒后拒绝）。允许/拒绝列表用 `worker.allowed_commands` / `worker.denied_commands` 追加。
+- 审批和设置修改写审计；审批状态保留在 `approvals` 表，服务启动时把上次遗留的 `permission` 审批标成过期。Web 聊天/任务页顶部会列出待审批项。
+- `budget.task_tokens` 用完会暂停任务；`budget.daily_tokens` 用完会停止派发新子任务并周期性提醒。`limits.stall_warn_secs`（默认 1200）发 `stall.warning`，`limits.stall_kill_secs`（默认 3600）取消 worker 并走失败重试。
+- 密钥：`sujinnd secret set NAME` 把值写到 `$SUJINN_HOME/secrets/NAME`（目录 700、文件 600）；也可以在启动 sujinnd 时用 `SUJINN_<NAME>`（内置回退只认 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`、`MEMORY_EMBEDDING_API_KEY`）。密钥只注入 Lead/worker/记忆整合子进程，不进入 sujinnd 自己的环境；`secrets.status` 只返回是否设置和来源。
+- 部署见 [deploy/README.md](deploy/README.md)：systemd 单元在 `deploy/sujinnd.service`，Docker 构建在 `Dockerfile`。Docker 镜像不含 DSH，需要时自行安装；当前版本没有检测沙箱后端，`worker.permission_fallback` 和 `notify.webhook` 还没实现。

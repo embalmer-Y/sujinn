@@ -649,6 +649,18 @@ Orca 的做法是不用 TLS，改用应用层端到端加密加每设备令牌�
 - 日志：`tracing` 结构化输出到 stdout 和文件。
 - 通知：`notify.webhook` 支持飞书、企业微信、钉钉机器人，在需要审批和任务完成时推送，弥补用户不在线。
 
+**M6 实现说明**：
+
+- 设置与审计：迁移 8 加 `approvals` 表和 `attempts.tokens` / `subtasks.step_approved` 列。`settings.get` 返回代码注册表里的公开设置（生效值、默认值、修改时间/修改者）；`settings.set` 校验类型和范围，写入 `settings` 表与 `audit`，广播 `settings.changed`；`settings.set` 的 value 省略或 null 恢复默认。`settings.get` / `settings.set` / `audit.list` / `secrets.status` / `backends.status` 对 Device、本机令牌和 Lead 的 Agent 令牌开放，并进幂等缓存。`server.bind`、`server.port`、`server.public_url`、`server.allowed_origins`、`lead.backend` 在服务启动时读取（CLI 参数优先）；`lead.model`、`worker.default_backend`、其余设置即时生效。
+- 审计：设置修改、审批决定、配对/撤销/配对换票写入 `audit` 表（任务和子任务状态变化仍在任务表与事件日志里，不进 `audit`）；`audit.list` 可按 action 过滤。`systemd` 单元和 Dockerfile 在 `deploy/` 下。健康检查仍是 `/api/health`、`/api/live`、`/api/ready`；优雅关闭沿用 M0 的 SIGTERM 处理（停止接受连接、等 HTTP 退出、删除 socket/元数据），还没有显式等待 worker 宽限期。
+- 密钥：`$SUJINN_HOME/secrets/NAME`（目录 700、文件 600）加 `SUJINN_<NAME>` 环境变量回退；`sujinnd secret set/list/status/remove` 是本机命令，不经过会话。`secrets.status` 只返回名字、是否设置和来源（file/env/none），不返回值。密钥只在启动 Lead/worker/记忆整合的 DSH 子进程时注入环境变量；`DEEPSEEK_API_KEY` 等五个常见名字可以从 `SUJINN_<NAME>` 回退，其他名字请用文件存储。嵌入 API 的密钥从 `MEMORY_EMBEDDING_API_KEY` 密钥读取，找不到时回退到 `SUJINN_MEMORY_EMBEDDING_API_KEY` 环境变量。
+- 审批：`approvals.list` / `approvals.resolve` 和 `approval.created` / `approval.resolved` 事件。`approval.policy=plan`（默认）时 `tasks.create` 把任务写成 `draft` 并在同一个事务里创建 `task_plan` 审批，审批通过后任务变 `active`，拒绝则任务和未完成子任务取消；`step` 时每个子任务第一次派发前创建 `subtask_step` 审批并停在 `awaiting_approval`，通过后才 `ready`、拒绝则子任务 `failed`（`step_approved` 记录是否已批准，失败重试会重新审批）。`approval.auto_accept=true` 时 worker 正常结束后服务端自动调用验收。`approval.dangerous_actions` 默认 `merge`：`tasks.merge` 的 `merge` 会先返回待处理的 `merge` 审批（`TaskMergeResult.merged=false`、`approval` 有值），批准后由 `approvals.resolve` 执行合并；列表里含 `delete` 时 `discard` 也一样。审批创建会通过 `[系统事件]` 通知 Lead（带审批 id），用户决定后由 Web 卡片、CLI 或 Lead 的 `approval_resolve` 记录；服务启动时把遗留的 `permission` 审批标成过期。Web 新增待审批卡片。
+- 审批状态边界：`tasks.updatePlan` 改草稿任务的子任务时任务仍留在 `draft` 并换一个新的 `task_plan` 审批；`draft` 和带 `awaiting_approval` 子任务的任务可以用 `tasks.cancel` 取消，取消任务会同时把未处理的审批标成 `cancelled`；暂停任务会取消已经没有等待者的 `permission` 审批，但保留计划/子任务审批。合并/丢弃审批在创建前会先检查分支、worktree、运行中的 worker、子任务验收状态和 base 分支。
+- 权限策略：`PolicyDecider` 按 §8.3 执行。读/搜索/抓取类放行；`write/edit/delete/move` 必须在请求的 `cwd` 内（按词法路径判断），只读 worker 的写请求直接拒绝；Bash 先看拒绝列表（内置 `rm -rf /`、`git push`、`curl | sh` 等，再追加 `worker.denied_commands`），再看允许列表（内置 git status/diff/log、ls、cat、测试/构建命令，再追加 `worker.allowed_commands`）；其余按 `approval.policy`：`auto` 直接允许，`plan`/`step` 创建 `permission` 审批并等待 `approval.permission_timeout_secs`（默认 600 秒，超时过期并拒绝）。无法读取命令或路径时也按审批策略处理。ACP 的 `session/request_permission` 由这个决策器回答，返回 `AllowOnce` / `Deny`。
+- 用量与预算：ACP 的 `UsageUpdate` 映射为 `WorkerEvent::Usage`（有 `cumulative_usage` 就用总 token，否则用 `used`），按 attempt 的 `MAX(tokens)` 记录；`budget.task_tokens` 超过时任务暂停、发 `budget.exceeded` 并通知 Lead；`budget.daily_tokens` 超过时停止派发新子任务并每 10 分钟最多提醒一次（按本地日界计算）。
+- 停滞：worker 每次事件更新运行进度；`limits.stall_warn_secs` 到点发 `stall.warning`（phase=warning）并通知 Lead，`limits.stall_kill_secs` 到点取消 worker 并按失败重试处理（phase=killed）。重试次数用尽后走原有的 `subtask.failed` 和 Lead 唤醒。
+- 与 M6 设计的差别 / 尚未实现：`worker.permission_fallback` 没有实现（也没有沙箱后端可用性检测，DSH 的沙箱行为由其在每次启动插件里设置的 `workspace-write` / `read-only` 决定）；`notify.webhook` 未实现（设置注册表里也没有这个键）；`sujinnd service install` 没有 CLI 命令，systemd 单元和 Dockerfile 以文件形式提供；没有推送/部署动作的审批（只拦了 merge 和可选的 discard/delete）；`approval.policy=plan` 下被拒绝的任务不自动清理 worktree 和分支（可用 `tasks.merge(action=discard)` 清理）；Docker 镜像不包含 DSH；审批的权限请求没有 AllowSession（一律 AllowOnce）；没有审批决定的导出/通知到 Webhook；预算按本地日界和近似 token 计数，未按真实费用计费。
+
 ## 14. 代码复用与标注
 
 ### 14.1 移植清单（初版，调研仍在补充）
@@ -742,7 +754,7 @@ sujinn/
 | M3 ✅ | 团队规划校验、任务 DAG、调度、单写者、暂停恢复取消、失败重试、崩溃恢复；任务卡 | 多 Bot 团队完成任务 |
 | M4 ✅ | 项目登记、worktree 隔离、diff、合并审批（merge / keep / discard）、冲突暂停、分支清理 | 任务在隔离分支上完成并可合并 |
 | M5 ✅ | 六层记忆、嵌入检索、整合、注入 | 跨会话记住偏好、教训、项目事实 |
-| M6 | 设置、审批、权限策略、预算、审计；systemd 与 Docker；文档 | 可交付的 v1 |
+| M6 ✅ | 设置、审批、权限策略、预算、审计；systemd 与 Docker；文档 | 可交付的 v1 |
 
 M1 之前需要你在 DSH 的 Models 页配好 DeepSeek API key。
 

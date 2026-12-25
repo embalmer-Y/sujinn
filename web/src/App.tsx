@@ -5,6 +5,7 @@ import {
   loadConnection,
   pairWithTicket,
   parsePairingLink,
+  type Approval,
   type Bot,
   type Connection,
   type Project,
@@ -86,6 +87,9 @@ export default function App() {
   const [diffError, setDiffError] = useState<{ taskId: string; message: string } | null>(null)
   const [busyTask, setBusyTask] = useState<string | null>(null)
   const [taskError, setTaskError] = useState<string | null>(null)
+  const [approvals, setApprovals] = useState<Approval[]>([])
+  const [approvalBusy, setApprovalBusy] = useState<string | null>(null)
+  const [approvalError, setApprovalError] = useState<string | null>(null)
 
   const clientRef = useRef<Client | null>(null)
   const connectionRef = useRef<Connection | null>(null)
@@ -162,6 +166,17 @@ export default function App() {
       setDiffError({ taskId, message: String(diffFailure?.message ?? diffFailure) })
     } finally {
       setDiffBusy((current) => (current === taskId ? null : current))
+    }
+  }, [])
+
+  const refreshApprovals = useCallback(async () => {
+    const client = clientRef.current
+    if (!client) return
+    try {
+      const result = await client.request('approvals.list', { status: 'pending', limit: 50 })
+      setApprovals((result.approvals ?? []) as Approval[])
+    } catch {
+      /* 审批列表取不到不影响聊天 */
     }
   }, [])
 
@@ -287,10 +302,14 @@ export default function App() {
         setActivity((current) => ({ ...current, [id]: '已中断' }))
         return
       }
+      case 'approval.created':
+      case 'approval.resolved':
+        void refreshApprovals()
+        return
       default:
         return
     }
-  }, [loadDetail])
+  }, [loadDetail, refreshApprovals])
 
   const subscribe = useCallback(async (client: Client, since: number | null) => {
     try {
@@ -330,6 +349,7 @@ export default function App() {
             void refreshTasks()
             void refreshBots()
             void refreshProjects()
+            void refreshApprovals()
             const open = expandedRef.current
             if (open) void loadDetail(open)
           } catch {
@@ -348,10 +368,11 @@ export default function App() {
       void refreshTasks()
       void refreshBots()
       void refreshProjects()
+      void refreshApprovals()
       const open = expandedRef.current
       if (open) void loadDetail(open)
     },
-    [handleEvent, subscribe, refreshTasks, refreshBots, refreshProjects, loadDetail],
+    [handleEvent, subscribe, refreshTasks, refreshBots, refreshProjects, refreshApprovals, loadDetail],
   )
 
   useEffect(() => {
@@ -402,9 +423,10 @@ export default function App() {
     void refreshTasks()
     void refreshBots()
     void refreshProjects()
+    void refreshApprovals()
     const open = expandedRef.current
     if (open) void loadDetail(open)
-  }, [view, refreshTasks, refreshBots, refreshProjects, loadDetail])
+  }, [view, refreshTasks, refreshBots, refreshProjects, refreshApprovals, loadDetail])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: 'end' })
@@ -467,6 +489,22 @@ export default function App() {
     }
   }
 
+  async function resolveApproval(approvalId: string, approved: boolean) {
+    const client = clientRef.current
+    if (!client || approvalBusy) return
+    setApprovalBusy(approvalId)
+    setApprovalError(null)
+    try {
+      await client.request('approvals.resolve', { approval_id: approvalId, approved })
+      await refreshApprovals()
+      void refreshTasks()
+    } catch (resolveError: any) {
+      setApprovalError(String(resolveError?.message ?? resolveError))
+    } finally {
+      setApprovalBusy(null)
+    }
+  }
+
   function unpair() {
     const client = clientRef.current
     clientRef.current = null
@@ -488,6 +526,8 @@ export default function App() {
     setDiffBusy(null)
     setDiffError(null)
     setTaskError(null)
+    setApprovals([])
+    setApprovalError(null)
     setView('chat')
     setConnected(false)
     setNeedsSetup(true)
@@ -547,6 +587,37 @@ export default function App() {
       </header>
 
       <main>
+        {(approvals.length > 0 || approvalError) && (
+          <section className="approval-panel">
+            <div className="approval-title">待你确认（{approvals.length}）</div>
+            {approvals.map((approval) => (
+              <div key={approval.id} className="approval-card">
+                <div>
+                  <strong>{approval.title}</strong>
+                  <span className="muted small"> · {approval.kind}</span>
+                </div>
+                {approval.detail && <pre>{approval.detail}</pre>}
+                <div className="approval-actions">
+                  <button
+                    className="small-button"
+                    disabled={approvalBusy === approval.id}
+                    onClick={() => void resolveApproval(approval.id, true)}
+                  >
+                    批准
+                  </button>
+                  <button
+                    className="small-button danger"
+                    disabled={approvalBusy === approval.id}
+                    onClick={() => void resolveApproval(approval.id, false)}
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            ))}
+            {approvalError && <div className="error">{approvalError}</div>}
+          </section>
+        )}
         {view === 'chat' ? (
           <>
         {messages.map((message) => (

@@ -84,6 +84,8 @@ fn idempotent_method(method: &str) -> bool {
             | MEMORY_LESSONS_ADD
             | MEMORY_FORGET
             | MEMORY_CONSOLIDATE
+            | SETTINGS_SET
+            | APPROVALS_RESOLVE
     )
 }
 
@@ -188,6 +190,63 @@ struct MemoryForgetInput {
     /// 按文字查找并遗忘（语义键/值、教训规则或情景文本包含这段文字），可选
     #[serde(default)]
     query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SettingsGetInput {
+    /// 只取这些键，可选
+    #[serde(default)]
+    keys: Option<Vec<String>>,
+    /// 按前缀过滤，例如 memory.
+    #[serde(default)]
+    prefix: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SettingsSetInput {
+    /// 设置键
+    key: String,
+    /// 新值；省略或 null 表示恢复默认
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SecretsStatusInput {
+    /// 检查这些密钥名，可选；只返回是否设置，不返回值
+    #[serde(default)]
+    names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AuditListInput {
+    /// 按动作过滤，例如 settings.set
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ApprovalListInput {
+    /// pending、approved、rejected、expired 或 cancelled
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ApprovalResolveInput {
+    /// 审批 id（approval_created 事件或 list 里能查到）
+    approval_id: String,
+    /// true 批准，false 拒绝
+    approved: bool,
+    /// 给用户看的原因，可选
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -709,13 +768,112 @@ impl Sujinn {
         )
         .await
     }
+
+    #[tool(
+        name = "settings_get",
+        description = "查看设置（生效值和默认值），可按键或前缀过滤。"
+    )]
+    async fn settings_get(
+        &self,
+        Parameters(input): Parameters<SettingsGetInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            SETTINGS_GET,
+            json!({ "keys": input.keys, "prefix": input.prefix }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "settings_set",
+        description = "修改一个设置；省略 value 表示恢复默认。修改会写审计并广播 settings.changed。只在用户明确要求时调用。"
+    )]
+    async fn settings_set(
+        &self,
+        Parameters(input): Parameters<SettingsSetInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            SETTINGS_SET,
+            json!({ "key": input.key, "value": input.value }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "secrets_status",
+        description = "查看密钥是否已设置（只返回名字、是否设置和来源，不返回密钥值）。"
+    )]
+    async fn secrets_status(
+        &self,
+        Parameters(input): Parameters<SecretsStatusInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(SECRETS_STATUS, json!({ "names": input.names }))
+            .await
+    }
+
+    #[tool(
+        name = "backends_status",
+        description = "检查各 Agent 后端（dsh、stub）是否可用。"
+    )]
+    async fn backends_status(&self) -> Result<Json<Value>, ErrorData> {
+        self.call(BACKENDS_STATUS, Value::Null).await
+    }
+
+    #[tool(
+        name = "audit_list",
+        description = "查看最近的审计记录（谁在什么时候做了什么），可按动作过滤。"
+    )]
+    async fn audit_list(
+        &self,
+        Parameters(input): Parameters<AuditListInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            AUDIT_LIST,
+            json!({ "action": input.action, "limit": input.limit }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "approval_list",
+        description = "列出审批（待处理的、或按任务过滤）。用户批准/拒绝前先用它确认审批 id。"
+    )]
+    async fn approval_list(
+        &self,
+        Parameters(input): Parameters<ApprovalListInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            APPROVALS_LIST,
+            json!({ "status": input.status, "task_id": input.task_id, "limit": input.limit }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "approval_resolve",
+        description = "记录用户对审批的决定（approval_id、approved）。必须等用户在聊天里明确同意或拒绝后再调用；不要替用户决定。"
+    )]
+    async fn approval_resolve(
+        &self,
+        Parameters(input): Parameters<ApprovalResolveInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            APPROVALS_RESOLVE,
+            json!({
+                "approval_id": input.approval_id,
+                "approved": input.approved,
+                "reason": input.reason,
+            }),
+        )
+        .await
+    }
 }
 
 #[tool_handler]
 impl ServerHandler for Sujinn {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("sujinn 的编排工具：管理 Bot、任务与子任务，以及长期记忆。方法是异步的，子任务完成后会以 [系统事件] 消息通知你。")
+            .with_instructions("sujinn 的编排工具：管理 Bot、任务与子任务、长期记忆、设置与审批。方法是异步的，子任务完成后会以 [系统事件] 消息通知你。")
             .with_server_info(rmcp::model::Implementation::new(
                 "sujinn-mcp",
                 env!("CARGO_PKG_VERSION"),
@@ -771,6 +929,13 @@ mod tests {
             "memory_lessons_add",
             "memory_list",
             "memory_forget",
+            "settings_get",
+            "settings_set",
+            "secrets_status",
+            "backends_status",
+            "audit_list",
+            "approval_list",
+            "approval_resolve",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),

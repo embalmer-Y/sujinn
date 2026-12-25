@@ -4,7 +4,7 @@ use chrono::Local;
 use serde_json::json;
 
 use super::*;
-use crate::{Db, EventLog, Paths};
+use crate::{Db, EventLog, Paths, Secrets};
 
 fn new_memory() -> (tempfile::TempDir, Memory) {
     let dir = tempfile::tempdir().unwrap();
@@ -468,12 +468,13 @@ async fn api_embedding_provider_parses_vectors_and_prefixes_queries() {
 
     let body = r#"{"data":[{"embedding":[1.0,0.0]}]}"#;
     let (url, handle) = embedding_server(body, 2).await;
+    let key_dir = tempfile::tempdir().unwrap();
     let db = Db::open_in_memory().unwrap();
     crate::settings::set(&db, "memory.embedding_provider", "api", "test").unwrap();
     crate::settings::set(&db, "memory.embedding_api_url", &url, "test").unwrap();
     crate::settings::set(&db, "memory.embedding_api_model", "test-model", "test").unwrap();
     crate::settings::set(&db, "memory.query_instruction", "off", "test").unwrap();
-    let embedder = Embedder::new();
+    let embedder = Embedder::new(Secrets::for_home(key_dir.path()));
 
     let document = embedder.embed_document(&db, "hello").await.unwrap();
     assert_eq!(document, vec![1.0, 0.0]);
@@ -493,7 +494,7 @@ async fn api_embedding_provider_parses_vectors_and_prefixes_queries() {
     let (url, handle) = embedding_server(body, 2).await;
     crate::settings::set(&db, "memory.embedding_api_url", &url, "test").unwrap();
     crate::settings::remove(&db, "memory.query_instruction", "test").unwrap();
-    let embedder = Embedder::new();
+    let embedder = Embedder::new(Secrets::for_home(key_dir.path()));
     let _ = embedder.embed_document(&db, "hello").await.unwrap();
     let query = embedder.embed_query(&db, "hello").await.unwrap();
     assert!(query.instructed);

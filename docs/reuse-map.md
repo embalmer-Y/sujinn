@@ -27,3 +27,6 @@ MMR（Jaccard）、注入筛查正则、历史分层规则、教训去重和整�
 没有移植的是：numpy/faiss 向量索引、进程内 llama.cpp 嵌入（sujinn 用可选的
 HTTP 提供者和关键词回退）、V2 member store、FTS 之外的技能/钩子记忆，
 以及上游按模型窗口计算的预算比例（sujinn 用设计 §11 的固定字符上限）。
+
+M6 的设置、审计、密钥、审批、权限策略、预算和停滞监控是自研实现；`deploy/` 和
+`Dockerfile` 按设计 §13 手写，没有复制 Orca 或 KiroCrew 的部署脚本。

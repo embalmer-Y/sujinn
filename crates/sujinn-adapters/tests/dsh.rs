@@ -17,6 +17,7 @@ fn request(cwd: std::path::PathBuf) -> WorkerRequest {
         model: None,
         reasoning_effort: None,
         mcp_servers: vec![],
+        env: Default::default(),
     }
 }
 

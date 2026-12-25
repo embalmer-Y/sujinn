@@ -7,7 +7,7 @@ description = "sujinn 的 Agent CLI 适配器"
 
 [dependencies]
 sujinn-proto = { workspace = true }
-agent-client-protocol = { version = "5.10", features = ["process"] }
+agent-client-protocol = { version = "5.10", features = ["process", "unstable_token_usage"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

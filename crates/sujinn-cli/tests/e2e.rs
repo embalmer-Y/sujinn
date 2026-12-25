@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::{Value, json};
 use sujinn_client::Client;
-use sujinn_proto::methods::{BOTS_CREATE, BotResult, TASKS_CREATE, TaskCreateResult};
+use sujinn_proto::methods::{BOTS_CREATE, BotResult, SETTINGS_SET, TASKS_CREATE, TaskCreateResult};
 
 /// 从测试可执行文件的位置向上找 `sujinnd`。单独跑这个包的测试时先把它编出来。
 fn find_sujinnd() -> Option<PathBuf> {
@@ -269,6 +269,21 @@ async fn tasks_commands_list_show_pause_and_cancel() {
     let token = metadata["auth_token"].as_str().unwrap().to_string();
     let socket = format!("unix://{}", home.join("run/sujinnd.sock").display());
     let mut client = Client::connect(Some(&socket), Some(&token)).await.unwrap();
+    // 这个用例不测试审批，直接设为 auto，避免 plan 策略把任务留在 draft。
+    client
+        .request(
+            SETTINGS_SET,
+            json!({ "key": "approval.policy", "value": "auto" }),
+        )
+        .await
+        .unwrap();
+    client
+        .request(
+            SETTINGS_SET,
+            json!({ "key": "approval.dangerous_actions", "value": "" }),
+        )
+        .await
+        .unwrap();
     let bot = client
         .request(
             BOTS_CREATE,
@@ -334,4 +349,56 @@ async fn tasks_commands_list_show_pause_and_cancel() {
     let cancel = sujinn(home, &config, &["tasks", "cancel", &task.task.id]);
     assert!(cancel.status.success(), "{}", stderr(&cancel));
     assert!(stdout(&cancel).contains("cancelled"), "{}", stdout(&cancel));
+}
+
+#[test]
+fn settings_audit_secrets_and_approvals_commands_work() {
+    let server = Server::start();
+    let home = server.home.path();
+    let config = home.join("client.json");
+
+    let list = sujinn(home, &config, &["settings", "list"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let out = stdout(&list);
+    assert!(out.contains("approval.policy"), "{out}");
+    assert!(out.contains("plan"), "the default should be visible: {out}");
+
+    let set = sujinn(
+        home,
+        &config,
+        &["settings", "set", "approval.policy", "auto"],
+    );
+    assert!(set.status.success(), "{}", stderr(&set));
+    assert!(
+        stdout(&set).contains("approval.policy = auto"),
+        "{}",
+        stdout(&set)
+    );
+
+    let get = sujinn(home, &config, &["settings", "get", "limits.max_attempts"]);
+    assert!(get.status.success(), "{}", stderr(&get));
+    assert!(
+        stdout(&get).contains("\"value\": \"2\""),
+        "{}",
+        stdout(&get)
+    );
+
+    let audit = sujinn(
+        home,
+        &config,
+        &["audit", "list", "--action", "settings.set"],
+    );
+    assert!(audit.status.success(), "{}", stderr(&audit));
+    assert!(
+        stdout(&audit).contains("settings.set"),
+        "{}",
+        stdout(&audit)
+    );
+
+    let secrets = sujinn(home, &config, &["secrets", "DEEPSEEK_API_KEY"]);
+    assert!(secrets.status.success(), "{}", stderr(&secrets));
+    assert!(stdout(&secrets).contains("unset"), "{}", stdout(&secrets));
+
+    let approvals = sujinn(home, &config, &["approvals", "list", "--status", "pending"]);
+    assert!(approvals.status.success(), "{}", stderr(&approvals));
 }

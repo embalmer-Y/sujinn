@@ -1,0 +1,29 @@
+# sujinn 服务端 systemd 单元。
+# 安装：
+#   sudo install -Dm644 deploy/sujinnd.service /etc/systemd/system/sujinnd.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sujinnd
+# 需要先把 sujinnd、sujinn-mcp（同目录）和 web/dist 放到 /usr/local/bin 和 /srv/sujinn。
+
+[Unit]
+Description=sujinn server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sujinn
+Group=sujinn
+Environment=SUJINN_HOME=/var/lib/sujinn
+Environment=SUJINN_WEB_DIST=/srv/sujinn/web
+Environment=RUST_LOG=info
+WorkingDirectory=/var/lib/sujinn
+ExecStart=/usr/local/bin/sujinnd serve --bind 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sujinn
+
+[Install]
+WantedBy=multi-user.target

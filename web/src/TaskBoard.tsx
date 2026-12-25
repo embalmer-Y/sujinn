@@ -33,6 +33,7 @@ const TASK_STATUS: Record<string, string> = {
 const SUBTASK_STATUS: Record<string, string> = {
   pending: '等待依赖',
   ready: '待派发',
+  awaiting_approval: '待审批',
   running: '运行中',
   awaiting_review: '待验收',
   done: '已通过',

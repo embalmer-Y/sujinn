@@ -6,26 +6,27 @@
 //!
 //! 关于唤醒：主 Bot 后端是 `stub` 时没有编排工具，也就不需要唤醒它。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use sujinn_adapters::{Adapters, Permission, WorkerEvent, WorkerRequest};
-use sujinn_core::{CoreError, Db, EventLog, Paths, now_ms, workspace};
+use sujinn_core::{CoreError, Db, EventLog, Paths, Secrets, now_ms, settings, workspace};
 use sujinn_proto::RpcError;
 use sujinn_proto::methods::*;
 use tokio_util::sync::CancellationToken;
 
+use crate::approval::Approvals;
 use crate::lead::Lead;
-use crate::rpc::{internal, parse, to_value};
+use crate::rpc::{internal, memory_error, parse, to_value};
 
 const BOT_COLUMNS: &str = "id, name, role, description, prompt, backend, model, reasoning_effort, permission, status, created_at, last_used_at";
 const TASK_COLUMNS: &str = "id, title, goal, spec, complexity, status, cwd, project_id, branch, worktree_path, base_ref, base_commit, base_branch, merged_at, merge_error, branch_deleted_at, created_at, updated_at";
 const PROJECT_COLUMNS: &str =
     "id, name, path, kind, repo_root, base_ref, shared_dirs, copy_files, created_at, updated_at";
-const SUBTASK_COLUMNS: &str = "id, task_id, idx, title, description, acceptance, bot_id, kind, depends_on, status, result, note, last_error, created_at, updated_at";
+const SUBTASK_COLUMNS: &str = "id, task_id, idx, title, description, acceptance, bot_id, kind, depends_on, status, result, note, last_error, created_at, updated_at, step_approved";
 /// 调度器检查的间隔。
 const TICK: Duration = Duration::from_millis(150);
 /// 默认同时运行的子任务数。
@@ -443,11 +444,31 @@ pub struct Orchestrator {
     runs: Arc<Mutex<HashMap<String, RunEntry>>>,
     /// 六层记忆；worker 启动时注入。
     memory: Arc<sujinn_core::memory::Memory>,
+    /// 审批。
+    approvals: Arc<Approvals>,
+    /// 文件密钥；启动 DSH 子进程时注入。
+    secrets: Arc<Secrets>,
+    /// 上次提醒预算超限的时间，避免每个 tick 都发通知。
+    budget_warned_at: Mutex<Option<Instant>>,
 }
 
 struct RunEntry {
     task_id: String,
     cancel: CancellationToken,
+    progress: Arc<Mutex<RunProgress>>,
+}
+
+struct RunProgress {
+    last: Instant,
+    warned: bool,
+    stalled: bool,
+}
+
+struct MergeExecution {
+    detail: TaskDetail,
+    branch: Option<String>,
+    merged: bool,
+    message: Option<String>,
 }
 
 struct GitTaskSetup {
@@ -470,7 +491,12 @@ impl RunGuard {
         subtask_id: &str,
         task_id: &str,
         cancel: CancellationToken,
-    ) -> Self {
+    ) -> (Self, Arc<Mutex<RunProgress>>) {
+        let progress = Arc::new(Mutex::new(RunProgress {
+            last: Instant::now(),
+            warned: false,
+            stalled: false,
+        }));
         runs.lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(
@@ -478,12 +504,16 @@ impl RunGuard {
                 RunEntry {
                     task_id: task_id.to_string(),
                     cancel,
+                    progress: progress.clone(),
                 },
             );
-        Self {
-            runs,
-            subtask_id: subtask_id.to_string(),
-        }
+        (
+            Self {
+                runs,
+                subtask_id: subtask_id.to_string(),
+            },
+            progress,
+        )
     }
 }
 
@@ -498,6 +528,7 @@ impl Drop for RunGuard {
 
 impl Orchestrator {
     /// 创建编排器并启动调度循环。
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         paths: Paths,
         db: Arc<Db>,
@@ -505,6 +536,8 @@ impl Orchestrator {
         adapters: Arc<Adapters>,
         lead: Arc<Lead>,
         memory: Arc<sujinn_core::memory::Memory>,
+        approvals: Arc<Approvals>,
+        secrets: Arc<Secrets>,
     ) -> Arc<Self> {
         let orchestrator = Arc::new(Self {
             paths,
@@ -514,6 +547,9 @@ impl Orchestrator {
             lead,
             runs: Arc::new(Mutex::new(HashMap::new())),
             memory,
+            approvals,
+            secrets,
+            budget_warned_at: Mutex::new(None),
         });
         if let Err(error) = orchestrator.recover_interrupted() {
             tracing::error!("cannot recover interrupted subtasks: {error}");
@@ -575,7 +611,13 @@ impl Orchestrator {
         if prompt.is_empty() {
             return Err(invalid("prompt is empty"));
         }
-        let backend = params.backend.unwrap_or_else(|| "dsh".to_string());
+        let backend = params.backend.unwrap_or_else(|| {
+            settings::effective(&self.db, "worker.default_backend")
+                .ok()
+                .flatten()
+                .filter(|backend| !backend.trim().is_empty())
+                .unwrap_or_else(|| "dsh".to_string())
+        });
         if self.adapters.get(&backend).is_none() {
             return Err(invalid(format!("unknown backend: {backend}")));
         }
@@ -1217,6 +1259,7 @@ impl Orchestrator {
 
         let task_id = uuid::Uuid::new_v4().to_string();
         let now = now_ms();
+        let plan_approval = self.approval_policy() == "plan";
         let ids: Vec<String> = (0..params.subtasks.len())
             .map(|_| uuid::Uuid::new_v4().to_string())
             .collect();
@@ -1260,7 +1303,7 @@ impl Orchestrator {
                     "INSERT INTO tasks (id, title, goal, spec, complexity, status, cwd,
                          project_id, branch, worktree_path, base_ref, base_commit, base_branch,
                          created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?14, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
                     params![
                         task_id,
                         title,
@@ -1274,7 +1317,8 @@ impl Orchestrator {
                         git_base_ref,
                         git_base_commit,
                         git_base_branch,
-                        now
+                        now,
+                        if plan_approval { "draft" } else { "active" }
                     ],
                 )?;
                 for (idx, item) in subtasks_spec.iter().enumerate() {
@@ -1302,11 +1346,42 @@ impl Orchestrator {
                 }
                 let task = fetch_task(tx.conn(), &task_id)?.expect("just inserted");
                 let subtasks = list_subtasks(tx.conn(), &task_id)?;
+                let approval = if plan_approval {
+                    let payload = json!({
+                        "task_id": task.id,
+                        "title": task.title,
+                        "goal": task.goal,
+                        "spec": spec,
+                        "complexity": complexity,
+                        "subtasks": subtasks.iter().map(|subtask| json!({
+                            "idx": subtask.idx,
+                            "title": subtask.title,
+                            "description": subtask.description,
+                            "acceptance": subtask.acceptance,
+                            "kind": subtask.kind,
+                            "bot_id": subtask.bot_id,
+                        })).collect::<Vec<_>>(),
+                    });
+                    let detail: String = spec.chars().take(4000).collect();
+                    let approval = sujinn_core::approvals::insert_in(
+                        tx.conn(),
+                        "task_plan",
+                        &format!("批准任务计划：{}", task.title),
+                        Some(&detail),
+                        Some(&task.id),
+                        None,
+                        &payload,
+                    )?;
+                    tx.append(KIND_APPROVAL_CREATED, json!({ "approval": approval }))?;
+                    Some(approval)
+                } else {
+                    None
+                };
                 tx.append(KIND_TASK_CREATED, json!({ "task": task }))?;
                 for subtask in &subtasks {
                     tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": subtask }))?;
                 }
-                Ok(TaskCreateResult { task, subtasks })
+                Ok(TaskCreateResult { task, subtasks, approval })
             });
         let result = match result {
             Ok(result) => result,
@@ -1317,6 +1392,9 @@ impl Orchestrator {
                 return Err(core_err(error));
             }
         };
+        if let Some(approval) = &result.approval {
+            self.approvals.announce(approval);
+        }
         to_value(result)
     }
 
@@ -1392,6 +1470,7 @@ impl Orchestrator {
         }
         let (max_bots_setting, max_subtasks_setting) = self.plan_settings();
         let now = now_ms();
+        let mut created_approval: Option<Approval> = None;
         let result = self
             .events
             .transact(|tx| {
@@ -1458,7 +1537,7 @@ impl Orchestrator {
                         task.complexity.clone()
                     };
                     let new_status = if params.subtasks.is_some() {
-                        "active"
+                        if task.status == "draft" { "draft" } else { "active" }
                     } else {
                         task.status.as_str()
                     };
@@ -1524,6 +1603,40 @@ impl Orchestrator {
                     }
                 }
                 let detail = fetch_detail(tx.conn(), &task.id)?.expect("the task still exists");
+                if task.status == "draft" && params.subtasks.is_some() {
+                    for approval in sujinn_core::approvals::cancel_pending_for_task_in(
+                        tx.conn(), &task.id,
+                    )? {
+                        tx.append(KIND_APPROVAL_RESOLVED, json!({ "approval": approval }))?;
+                    }
+                    let payload = json!({
+                        "task_id": detail.task.id,
+                        "title": detail.task.title,
+                        "goal": detail.task.goal,
+                        "spec": detail.task.spec,
+                        "complexity": detail.task.complexity,
+                        "subtasks": detail.subtasks.iter().map(|subtask| json!({
+                            "idx": subtask.idx,
+                            "title": subtask.title,
+                            "description": subtask.description,
+                            "acceptance": subtask.acceptance,
+                            "kind": subtask.kind,
+                            "bot_id": subtask.bot_id,
+                        })).collect::<Vec<_>>(),
+                    });
+                    let spec = detail.task.spec.clone().unwrap_or_default();
+                    let approval = sujinn_core::approvals::insert_in(
+                        tx.conn(),
+                        "task_plan",
+                        &format!("批准任务计划：{}", detail.task.title),
+                        Some(&spec.chars().take(4000).collect::<String>()),
+                        Some(&detail.task.id),
+                        None,
+                        &payload,
+                    )?;
+                    tx.append(KIND_APPROVAL_CREATED, json!({ "approval": approval }))?;
+                    created_approval = Some(approval);
+                }
                 tx.append(KIND_TASK_UPDATED, json!({ "task": detail.task.clone() }))?;
                 for subtask in detail
                     .subtasks
@@ -1570,6 +1683,11 @@ impl Orchestrator {
                             let updated = fetch_subtask(tx.conn(), &subtask.id)?
                                 .expect("the subtask still exists");
                             tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": updated }))?;
+                        }
+                        for approval in sujinn_core::approvals::cancel_pending_permissions_for_task_in(
+                            tx.conn(), &task.id,
+                        )? {
+                            tx.append(KIND_APPROVAL_RESOLVED, json!({ "approval": approval }))?;
                         }
                         let detail = fetch_detail(tx.conn(), &task.id)?
                             .expect("the task still exists");
@@ -1652,7 +1770,7 @@ impl Orchestrator {
                         fetch_detail(tx.conn(), &task.id)?.expect("the task still exists"),
                         false,
                     )),
-                    "active" | "paused" | "failed" => {
+                    "active" | "paused" | "failed" | "draft" => {
                         tx.conn().execute(
                             "UPDATE tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2",
                             params![now, task.id],
@@ -1664,6 +1782,7 @@ impl Orchestrator {
                                     subtask.status.as_str(),
                                     "pending"
                                         | "ready"
+                                        | "awaiting_approval"
                                         | "running"
                                         | "awaiting_review"
                                         | "interrupted"
@@ -1680,13 +1799,18 @@ impl Orchestrator {
                                 .expect("the subtask still exists");
                             tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": updated }))?;
                         }
+                        for approval in sujinn_core::approvals::cancel_pending_for_task_in(
+                            tx.conn(), &task.id,
+                        )? {
+                            tx.append(KIND_APPROVAL_RESOLVED, json!({ "approval": approval }))?;
+                        }
                         let detail = fetch_detail(tx.conn(), &task.id)?
                             .expect("the task still exists");
                         tx.append(KIND_TASK_UPDATED, json!({ "task": detail.task.clone() }))?;
                         Ok((detail, true))
                     }
                     other => Err(CoreError::Invalid(format!(
-                        "only active, paused or failed tasks can be cancelled (the task is {other})"
+                        "only active, paused, failed or draft tasks can be cancelled (the task is {other})"
                     ))),
                 }
             })
@@ -1696,6 +1820,265 @@ impl Orchestrator {
         }
         detail.task.spec = Some(self.latest_spec(&detail.task));
         to_value(detail)
+    }
+
+    /// 记录用户的审批决定，并应用计划/子任务审批的状态变化。
+    pub fn approvals_resolve(&self, params: Value, actor: &str) -> Result<Value, RpcError> {
+        let params: ApprovalResolveParams = parse(params)?;
+        let existing = sujinn_core::approvals::fetch(&self.db, &params.approval_id)
+            .map_err(core_err)?
+            .ok_or_else(|| not_found(format!("no approval {}", params.approval_id)))?;
+        if existing.status != "pending" {
+            return Err(invalid(format!(
+                "approval {} is already {}",
+                existing.id, existing.status
+            )));
+        }
+        if existing.kind == "merge" {
+            return self.resolve_merge_approval(
+                &existing,
+                params.approved,
+                actor,
+                params.reason.as_deref(),
+            );
+        }
+        if existing.kind == "permission" {
+            let approval = self
+                .approvals
+                .resolve(
+                    &existing.id,
+                    params.approved,
+                    actor,
+                    params.reason.as_deref(),
+                )
+                .map_err(memory_error)?;
+            return to_value(ApprovalResolveResult {
+                approval,
+                task: None,
+                subtask: None,
+            });
+        }
+        let approved = params.approved;
+        let reason = params.reason.clone();
+        let approval_id = existing.id.clone();
+        let (approval, task, subtask) = self
+            .events
+            .transact(|tx| {
+                let approval = sujinn_core::approvals::resolve_in(
+                    tx.conn(),
+                    &approval_id,
+                    approved,
+                    actor,
+                    reason.as_deref(),
+                )?;
+                tx.append(KIND_APPROVAL_RESOLVED, json!({ "approval": approval }))?;
+                let mut task: Option<Task> = None;
+                let mut subtask: Option<Subtask> = None;
+                match approval.kind.as_str() {
+                    "task_plan" => {
+                        let Some(task_id) = approval.task_id.as_deref() else {
+                            return Ok((approval, None, None));
+                        };
+                        let now = now_ms();
+                        if approved {
+                            let changed = tx.conn().execute(
+                                "UPDATE tasks SET status = 'active', updated_at = ?1
+                                 WHERE id = ?2 AND status = 'draft'",
+                                params![now, task_id],
+                            )? > 0;
+                            if changed {
+                                let current = fetch_task(tx.conn(), task_id)?.ok_or_else(|| {
+                                    CoreError::NotFound("task vanished".to_string())
+                                })?;
+                                tx.append(KIND_TASK_UPDATED, json!({ "task": current }))?;
+                                task = Some(current);
+                            }
+                        } else {
+                            let changed = tx.conn().execute(
+                                "UPDATE tasks SET status = 'cancelled', updated_at = ?1
+                                 WHERE id = ?2 AND status = 'draft'",
+                                params![now, task_id],
+                            )? > 0;
+                            if changed {
+                                let unfinished = list_subtasks(tx.conn(), task_id)?;
+                                for item in unfinished.into_iter().filter(|item| {
+                                    matches!(
+                                        item.status.as_str(),
+                                        "pending" | "ready" | "awaiting_approval"
+                                    )
+                                }) {
+                                    tx.conn().execute(
+                                        "UPDATE subtasks SET status = 'cancelled', last_error = ?1,
+                                             updated_at = ?2 WHERE id = ?3",
+                                        params!["用户拒绝了任务计划", now, item.id],
+                                    )?;
+                                    if let Some(updated) = fetch_subtask(tx.conn(), &item.id)? {
+                                        tx.append(
+                                            KIND_SUBTASK_UPDATED,
+                                            json!({ "subtask": updated }),
+                                        )?;
+                                    }
+                                }
+                                let current = fetch_task(tx.conn(), task_id)?.ok_or_else(|| {
+                                    CoreError::NotFound("task vanished".to_string())
+                                })?;
+                                tx.append(KIND_TASK_UPDATED, json!({ "task": current }))?;
+                                task = Some(current);
+                            }
+                        }
+                    }
+                    "subtask_step" => {
+                        let Some(subtask_id) = approval.subtask_id.as_deref() else {
+                            return Ok((approval, None, None));
+                        };
+                        let now = now_ms();
+                        let changed = if approved {
+                            tx.conn().execute(
+                                "UPDATE subtasks SET status = 'ready', step_approved = 1,
+                                     updated_at = ?1
+                                 WHERE id = ?2 AND status = 'awaiting_approval'",
+                                params![now, subtask_id],
+                            )? > 0
+                        } else {
+                            tx.conn().execute(
+                                "UPDATE subtasks SET status = 'failed', step_approved = 0,
+                                     last_error = ?1, updated_at = ?2
+                                 WHERE id = ?3 AND status = 'awaiting_approval'",
+                                params!["用户拒绝了子任务", now, subtask_id],
+                            )? > 0
+                        };
+                        if changed && let Some(current) = fetch_subtask(tx.conn(), subtask_id)? {
+                            tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": current }))?;
+                            subtask = Some(current);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok((approval, task, subtask))
+            })
+            .map_err(core_err)?;
+        if let Err(error) =
+            sujinn_core::audit(&self.db, actor, "approvals.resolve", Some(&approval.id))
+        {
+            tracing::warn!("audit write failed: {error}");
+        }
+        if !actor.starts_with("agent:") {
+            self.notify_lead(format!(
+                "[系统事件] 审批 {}（{}）已由 {actor} {}。{}\n任务/子任务状态：{} / {}",
+                approval.id,
+                approval.title,
+                if approved { "批准" } else { "拒绝" },
+                approval.reason.as_deref().unwrap_or(""),
+                task.as_ref()
+                    .map(|task| task.status.as_str())
+                    .unwrap_or("-"),
+                subtask
+                    .as_ref()
+                    .map(|subtask| subtask.status.as_str())
+                    .unwrap_or("-"),
+            ));
+        }
+        to_value(ApprovalResolveResult {
+            approval,
+            task,
+            subtask,
+        })
+    }
+
+    fn resolve_merge_approval(
+        &self,
+        approval: &Approval,
+        approved: bool,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        if !approved {
+            let resolved = self
+                .events
+                .transact(|tx| {
+                    let approval = sujinn_core::approvals::resolve_in(
+                        tx.conn(),
+                        &approval.id,
+                        false,
+                        actor,
+                        reason,
+                    )?;
+                    tx.append(KIND_APPROVAL_RESOLVED, json!({ "approval": approval }))?;
+                    Ok(approval)
+                })
+                .map_err(core_err)?;
+            if let Err(error) =
+                sujinn_core::audit(&self.db, actor, "approvals.resolve", Some(&approval.id))
+            {
+                tracing::warn!("audit write failed: {error}");
+            }
+            let task = approval
+                .task_id
+                .as_deref()
+                .map(|task_id| self.db.with(|conn| fetch_task(conn, task_id)))
+                .transpose()
+                .map_err(core_err)?
+                .flatten();
+            if !actor.starts_with("agent:") {
+                self.notify_lead(format!(
+                    "[系统事件] 合并审批 {} 已被 {actor} 拒绝，任务保持不动。",
+                    approval.id
+                ));
+            }
+            return to_value(ApprovalResolveResult {
+                approval: resolved,
+                task,
+                subtask: None,
+            });
+        }
+        // 先记录批准，再执行合并；合并失败会把错误返回给调用方。
+        let resolved = self
+            .events
+            .transact(|tx| {
+                let approval = sujinn_core::approvals::resolve_in(
+                    tx.conn(),
+                    &approval.id,
+                    true,
+                    actor,
+                    reason,
+                )?;
+                tx.append(KIND_APPROVAL_RESOLVED, json!({ "approval": approval }))?;
+                Ok(approval)
+            })
+            .map_err(core_err)?;
+        if let Err(error) =
+            sujinn_core::audit(&self.db, actor, "approvals.resolve", Some(&approval.id))
+        {
+            tracing::warn!("audit write failed: {error}");
+        }
+        let task_id = approval
+            .task_id
+            .clone()
+            .ok_or_else(|| invalid("merge approval has no task id"))?;
+        let action = approval
+            .payload
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("merge")
+            .to_string();
+        let execution = self.perform_merge(&TaskMergeParams {
+            task_id: task_id.clone(),
+            action,
+        })?;
+        let task = execution.detail.task;
+        let message = execution.message;
+        if !actor.starts_with("agent:") {
+            self.notify_lead(format!(
+                "[系统事件] 合并审批 {} 已批准，合并结果：{}",
+                resolved.id,
+                message.unwrap_or_else(|| "已完成".to_string())
+            ));
+        }
+        to_value(ApprovalResolveResult {
+            approval: resolved,
+            task: Some(task),
+            subtask: None,
+        })
     }
 
     pub fn tasks_diff(&self, params: Value) -> Result<Value, RpcError> {
@@ -1739,6 +2122,124 @@ impl Orchestrator {
 
     pub fn tasks_merge(&self, params: Value) -> Result<Value, RpcError> {
         let params: TaskMergeParams = parse(params)?;
+        let action = params.action.trim().to_string();
+        if !matches!(action.as_str(), "merge" | "keep" | "discard") {
+            return Err(invalid("action must be merge, keep or discard"));
+        }
+        let dangerous = settings::effective(&self.db, "approval.dangerous_actions")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "merge".to_string());
+        let dangerous = dangerous
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect::<Vec<_>>();
+        let gated = (action == "merge" && dangerous.contains(&"merge"))
+            || (action == "discard" && dangerous.contains(&"delete"));
+        if gated {
+            let task = self
+                .db
+                .with(|conn| fetch_task(conn, &params.task_id))
+                .map_err(core_err)?
+                .ok_or_else(|| not_found(format!("no task {}", params.task_id)))?;
+            if task.branch.is_none() {
+                return Err(invalid("the task has no git branch"));
+            }
+            if task.worktree_path.is_none() {
+                return Err(invalid("the task has no worktree to merge or clean up"));
+            }
+            if self.task_has_running_work(&task.id)? {
+                return Err(invalid(
+                    "workers are still running; wait for them to finish",
+                ));
+            }
+            if action == "merge" && task.status == "cancelled" {
+                return Err(invalid("the task is cancelled"));
+            }
+            if action != "discard" && !self.all_subtasks_done(&task.id)? {
+                return Err(invalid(
+                    "all subtasks must be accepted before merging or keeping the branch",
+                ));
+            }
+            if action == "merge" && task.base_branch.is_none() {
+                return Err(invalid(
+                    "the task was not created from a local base branch; merge manually or choose keep",
+                ));
+            }
+            let pending = self
+                .approvals
+                .list(Some("pending"), Some(&task.id), 20)
+                .map_err(core_err)?;
+            let approval = match pending.into_iter().find(|approval| {
+                approval.kind == "merge"
+                    && approval.payload["action"].as_str() == Some(action.as_str())
+            }) {
+                Some(approval) => approval,
+                None => {
+                    let detail = if action == "merge" {
+                        format!(
+                            "把任务分支 `{}` 合并到 `{}`（需要主检出干净且在该分支上）。",
+                            task.branch.as_deref().unwrap_or("-"),
+                            task.base_branch.as_deref().unwrap_or("-")
+                        )
+                    } else {
+                        format!(
+                            "丢弃任务分支 `{}`：删除 worktree 和分支，任务取消。",
+                            task.branch.as_deref().unwrap_or("-")
+                        )
+                    };
+                    let title = if action == "merge" {
+                        format!("批准合并：{}", task.title)
+                    } else {
+                        format!("批准丢弃任务分支：{}", task.title)
+                    };
+                    self.approvals
+                        .create(
+                            "merge",
+                            &title,
+                            Some(&detail),
+                            Some(&task.id),
+                            None,
+                            &json!({ "task_id": task.id, "action": action }),
+                        )
+                        .map_err(core_err)?
+                }
+            };
+            let detail = self
+                .db
+                .with(|conn| fetch_detail(conn, &task.id))
+                .map_err(core_err)?
+                .ok_or_else(|| not_found(format!("no task {}", task.id)))?;
+            let TaskDetail { mut task, subtasks } = detail;
+            task.spec = Some(self.latest_spec(&task));
+            let branch = task.branch.clone();
+            return to_value(TaskMergeResult {
+                task,
+                subtasks,
+                action,
+                branch,
+                merged: false,
+                message: Some("等待用户审批；批准后会用同一种操作完成合并/丢弃".to_string()),
+                approval: Some(approval),
+            });
+        }
+        let execution = self.perform_merge(&params)?;
+        let TaskDetail { mut task, subtasks } = execution.detail;
+        task.spec = Some(self.latest_spec(&task));
+        to_value(TaskMergeResult {
+            task,
+            subtasks,
+            action,
+            branch: execution.branch,
+            merged: execution.merged,
+            message: execution.message,
+            approval: None,
+        })
+    }
+
+    /// 真正执行 merge / keep / discard（不带审批闸门）。
+    fn perform_merge(&self, params: &TaskMergeParams) -> Result<MergeExecution, RpcError> {
         let action = params.action.trim().to_string();
         if !matches!(action.as_str(), "merge" | "keep" | "discard") {
             return Err(invalid("action must be merge, keep or discard"));
@@ -1797,6 +2298,11 @@ impl Orchestrator {
                         let updated = fetch_subtask(tx.conn(), &subtask.id)?
                             .expect("the subtask still exists");
                         tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": updated }))?;
+                    }
+                    for approval in sujinn_core::approvals::cancel_pending_for_task_in(
+                        tx.conn(), &task.id,
+                    )? {
+                        tx.append(KIND_APPROVAL_RESOLVED, json!({ "approval": approval }))?;
                     }
                     let task = fetch_task(tx.conn(), &task.id)?.expect("task exists");
                     tx.append(KIND_TASK_UPDATED, json!({ "task": task }))?;
@@ -1897,12 +2403,8 @@ impl Orchestrator {
             }
         };
 
-        let TaskDetail { mut task, subtasks } = detail;
-        task.spec = Some(self.latest_spec(&task));
-        to_value(TaskMergeResult {
-            task,
-            subtasks,
-            action,
+        Ok(MergeExecution {
+            detail,
             branch: Some(branch),
             merged,
             message: Some(message),
@@ -2174,11 +2676,179 @@ impl Orchestrator {
 
     // ── 调度器 ──────────────────────────────────────────────────────
 
+    /// 20 分钟没有 worker 事件告警，60 分钟取消 worker。
+    fn monitor_stalls(&self) {
+        let warn_secs = self.setting_usize("limits.stall_warn_secs", 1200, 1, 86_400) as u64;
+        let kill_secs = self.setting_usize("limits.stall_kill_secs", 3600, 1, 7 * 86_400) as u64;
+        let entries = {
+            let runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
+            runs.iter()
+                .map(|(subtask_id, entry)| {
+                    (
+                        subtask_id.clone(),
+                        entry.task_id.clone(),
+                        entry.progress.clone(),
+                        entry.cancel.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (subtask_id, task_id, progress, cancel) in entries {
+            let (warn_now, kill_now, idle) = {
+                let mut progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+                let idle = progress.last.elapsed().as_secs();
+                let warn_now = !progress.warned && idle >= warn_secs && !progress.stalled;
+                if warn_now {
+                    progress.warned = true;
+                }
+                let kill_now = !progress.stalled && idle >= kill_secs;
+                if kill_now {
+                    progress.stalled = true;
+                }
+                (warn_now, kill_now, idle)
+            };
+            if warn_now {
+                self.emit_worker(
+                    &task_id,
+                    &subtask_id,
+                    KIND_STALL_WARNING,
+                    json!({ "phase": "warning", "idle_secs": idle, "limit_secs": warn_secs }),
+                );
+                self.notify_lead(format!(
+                    "[系统事件] 子任务 {subtask_id}（任务 {task_id}）已经 {idle} 秒没有新事件（告警阈值 {warn_secs} 秒）。如果它还在推进可以忽略；到 {kill_secs} 秒没有进展会被中止。"
+                ));
+            }
+            if kill_now {
+                self.emit_worker(
+                    &task_id,
+                    &subtask_id,
+                    KIND_STALL_WARNING,
+                    json!({ "phase": "killed", "idle_secs": idle, "limit_secs": kill_secs }),
+                );
+                self.notify_lead(format!(
+                    "[系统事件] 子任务 {subtask_id}（任务 {task_id}）停滞超过 {kill_secs} 秒，已中止 worker；失败重试次数用尽后你会收到 subtask.failed。"
+                ));
+                cancel.cancel();
+            }
+        }
+    }
+
+    fn notify_lead(&self, text: String) {
+        if self.lead.backend_id() != "stub" {
+            self.lead.notify(text);
+        }
+    }
+
+    /// 任务 token 预算用完时暂停任务，等用户提高预算后再恢复。
+    fn enforce_task_budgets(&self) {
+        let limit = self.setting_usize("budget.task_tokens", 0, 0, 1_000_000_000) as i64;
+        if limit <= 0 {
+            return;
+        }
+        let over = self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id FROM tasks t
+                 WHERE t.status = 'active'
+                   AND (SELECT COALESCE(SUM(a.tokens), 0) FROM attempts a
+                        JOIN subtasks s ON s.id = a.subtask_id WHERE s.task_id = t.id) >= ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        });
+        let Ok(task_ids) = over else {
+            return;
+        };
+        for task_id in task_ids {
+            self.db.with(|conn| {
+                conn.execute(
+                    "UPDATE tasks SET status = 'paused', updated_at = ?1 WHERE id = ?2 AND status = 'active'",
+                    params![now_ms(), task_id],
+                )?;
+                Ok(())
+            })
+            .ok();
+            if let Ok(Some(task)) = self.db.with(|conn| fetch_task(conn, &task_id)) {
+                self.emit_task(&task);
+            }
+            self.events
+                .append_full(
+                    KIND_BUDGET_EXCEEDED,
+                    Some(&task_id),
+                    None,
+                    json!({ "scope": "task", "limit": limit }),
+                )
+                .ok();
+            self.notify_lead(format!(
+                "[系统事件] 任务 {task_id} 达到了任务 token 预算（{limit}），已被暂停。请告诉用户提高 budget.task_tokens 后再恢复任务，或调整计划。"
+            ));
+        }
+    }
+
+    fn daily_budget_exceeded(&self) -> bool {
+        let limit = self.setting_usize("budget.daily_tokens", 0, 0, 1_000_000_000) as i64;
+        if limit <= 0 {
+            return false;
+        }
+        use chrono::{Local, TimeZone};
+        let start = Local::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|naive| Local.from_local_datetime(&naive).single())
+            .map(|time| time.timestamp_millis())
+            .unwrap_or(now_ms() - 86_400_000);
+        let used: i64 = self
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE(SUM(tokens), 0) FROM attempts WHERE started_at >= ?1",
+                    params![start],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap_or(0);
+        if used < limit {
+            return false;
+        }
+        let should_notify = {
+            let mut guard = self
+                .budget_warned_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let due = guard.is_none_or(|at| at.elapsed() >= Duration::from_secs(600));
+            if due {
+                *guard = Some(Instant::now());
+            }
+            due
+        };
+        if should_notify {
+            self.events
+                .append(
+                    KIND_BUDGET_EXCEEDED,
+                    json!({ "scope": "daily", "tokens": used, "limit": limit }),
+                )
+                .ok();
+            self.notify_lead(format!(
+                "[系统事件] 今天的 token 预算已用完（{used}/{limit}），新的子任务暂停派发。可以告诉用户等到明天，或提高 budget.daily_tokens。"
+            ));
+        }
+        true
+    }
+
     async fn tick(self: &Arc<Self>) {
+        self.monitor_stalls();
+        self.enforce_task_budgets();
+        if self.daily_budget_exceeded() {
+            return;
+        }
         if let Err(error) = self.promote_ready() {
             tracing::warn!("cannot promote pending subtasks: {error}");
             return;
         }
+        self.request_step_approvals();
         let max_parallel =
             self.setting_usize("limits.max_parallel_workers", DEFAULT_MAX_PARALLEL, 1, 16);
         let running = match self.count_running() {
@@ -2226,6 +2896,13 @@ impl Orchestrator {
             let cancel = CancellationToken::new();
             tokio::spawn(async move { this.run_subtask(subtask_id, task_id, cancel).await });
         }
+    }
+
+    fn approval_policy(&self) -> String {
+        settings::effective(&self.db, "approval.policy")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "plan".to_string())
     }
 
     fn setting_usize(&self, key: &str, default: usize, min: usize, max: usize) -> usize {
@@ -2439,6 +3116,80 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// `approval.policy=step`：每个子任务第一次派发前先请用户确认。
+    fn request_step_approvals(&self) {
+        if self.approval_policy() != "step" {
+            return;
+        }
+        let subtasks = match self.ready_subtasks_unapproved() {
+            Ok(subtasks) => subtasks,
+            Err(error) => {
+                tracing::warn!("cannot list subtasks awaiting step approval: {error}");
+                return;
+            }
+        };
+        for subtask in subtasks {
+            let created = self.events.transact(|tx| {
+                let changed = tx.conn().execute(
+                    "UPDATE subtasks SET status = 'awaiting_approval', updated_at = ?1
+                     WHERE id = ?2 AND status = 'ready' AND step_approved = 0",
+                    params![now_ms(), subtask.id],
+                )? > 0;
+                if !changed {
+                    return Ok(None);
+                }
+                let payload = json!({
+                    "task_id": subtask.task_id,
+                    "subtask_id": subtask.id,
+                    "title": subtask.title,
+                    "description": subtask.description,
+                    "acceptance": subtask.acceptance,
+                    "kind": subtask.kind,
+                    "bot_id": subtask.bot_id,
+                });
+                let approval = sujinn_core::approvals::insert_in(
+                    tx.conn(),
+                    "subtask_step",
+                    &format!("批准子任务：{}", subtask.title),
+                    Some(&format!(
+                        "{}\n验收：{}",
+                        subtask.description, subtask.acceptance
+                    )),
+                    Some(&subtask.task_id),
+                    Some(&subtask.id),
+                    &payload,
+                )?;
+                if let Some(updated) = fetch_subtask(tx.conn(), &subtask.id)? {
+                    tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": updated }))?;
+                }
+                tx.append(KIND_APPROVAL_CREATED, json!({ "approval": approval }))?;
+                Ok(Some(approval))
+            });
+            match created {
+                Ok(Some(approval)) => self.approvals.announce(&approval),
+                Ok(None) => {}
+                Err(error) => tracing::warn!("cannot create a step approval: {error}"),
+            }
+        }
+    }
+
+    fn ready_subtasks_unapproved(&self) -> sujinn_core::Result<Vec<Subtask>> {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SUBTASK_COLUMNS} FROM subtasks s
+                 WHERE s.status = 'ready' AND s.step_approved = 0
+                   AND s.task_id IN (SELECT id FROM tasks WHERE status = 'active')
+                 ORDER BY s.task_id, s.idx"
+            ))?;
+            let rows = stmt.query_map([], subtask_from_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     fn count_running(&self) -> sujinn_core::Result<usize> {
         self.db.with(|conn| {
             let count: i64 = conn.query_row(
@@ -2518,7 +3269,8 @@ impl Orchestrator {
         task_id: String,
         cancel: CancellationToken,
     ) {
-        let _guard = RunGuard::register(self.runs.clone(), &subtask_id, &task_id, cancel.clone());
+        let (_guard, progress) =
+            RunGuard::register(self.runs.clone(), &subtask_id, &task_id, cancel.clone());
         let now = now_ms();
         let loaded = self.db.with(|conn| {
             let Some(subtask) = fetch_subtask(conn, &subtask_id)? else {
@@ -2659,6 +3411,10 @@ impl Orchestrator {
             model: bot.model.clone(),
             reasoning_effort: bot.reasoning_effort.clone(),
             mcp_servers: vec![],
+            env: self.secrets.environment().unwrap_or_else(|error| {
+                tracing::warn!("cannot read secrets for the worker: {error}");
+                BTreeMap::new()
+            }),
         };
         let mut handle = match adapter.start(request).await {
             Ok(handle) => handle,
@@ -2691,7 +3447,7 @@ impl Orchestrator {
                     grace_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
                 }
                 event = handle.events.recv(), if events_open => match event {
-                    Some(event) => self.forward_worker_event(&task.id, &subtask.id, &attempt_id, event, &mut final_text),
+                    Some(event) => self.forward_worker_event(&task.id, &subtask.id, &attempt_id, event, &mut final_text, &progress),
                     None => events_open = false,
                 },
                 _ = tokio::time::sleep_until(grace_deadline.unwrap_or(fallback_deadline)), if grace_deadline.is_some() => {
@@ -2701,7 +3457,14 @@ impl Orchestrator {
             }
         }
         while let Ok(event) = handle.events.try_recv() {
-            self.forward_worker_event(&task.id, &subtask.id, &attempt_id, event, &mut final_text);
+            self.forward_worker_event(
+                &task.id,
+                &subtask.id,
+                &attempt_id,
+                event,
+                &mut final_text,
+                &progress,
+            );
         }
         let result_session = done_result.as_ref().and_then(|result| match result {
             Ok(result) => Some(result.session_id.clone()).filter(|id| !id.is_empty()),
@@ -2713,13 +3476,28 @@ impl Orchestrator {
             final_text = result.final_text.clone();
         }
         if cancel_requested || cancel.is_cancelled() {
-            self.finish_interrupted(
-                &subtask.id,
-                &attempt_id,
-                result_session.as_deref(),
-                final_text,
-            )
-            .await;
+            let stalled = progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .stalled;
+            if stalled {
+                self.fail_subtask(
+                    &task.id,
+                    &subtask.id,
+                    &attempt_id,
+                    result_session.as_deref(),
+                    "worker stalled: no progress within the kill limit".to_string(),
+                )
+                .await;
+            } else {
+                self.finish_interrupted(
+                    &subtask.id,
+                    &attempt_id,
+                    result_session.as_deref(),
+                    final_text,
+                )
+                .await;
+            }
             return;
         }
 
@@ -2786,6 +3564,16 @@ impl Orchestrator {
                             KIND_SUBTASK_FINISHED,
                             json!({ "final_text": final_text, "bot": bot.name }),
                         );
+                        if settings::effective(&self.db, "approval.auto_accept")
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some("true")
+                            && let Err(error) =
+                                self.subtasks_accept(json!({ "subtask_id": subtask.id }))
+                        {
+                            tracing::warn!("cannot auto-accept subtask {}: {error:?}", subtask.id);
+                        }
                         self.wake_lead_success(&task, &subtask, &bot, &final_text)
                             .await;
                     }
@@ -2814,7 +3602,15 @@ impl Orchestrator {
         attempt_id: &str,
         event: WorkerEvent,
         final_text: &mut String,
+        progress: &Arc<Mutex<RunProgress>>,
     ) {
+        {
+            let mut progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+            progress.last = Instant::now();
+            if !progress.stalled {
+                progress.warned = false;
+            }
+        }
         match event {
             WorkerEvent::Session { session_id } => {
                 let _ = self.db.with(|conn| {
@@ -2872,6 +3668,20 @@ impl Orchestrator {
                     subtask_id,
                     KIND_WORKER_STATUS,
                     json!({ "phase": phase }),
+                );
+            }
+            WorkerEvent::Usage { tokens } => {
+                let _ = self.db.with(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE attempts SET tokens = MAX(tokens, ?1) WHERE id = ?2",
+                        params![tokens as i64, attempt_id],
+                    )? > 0)
+                });
+                self.emit_worker(
+                    task_id,
+                    subtask_id,
+                    KIND_WORKER_STATUS,
+                    json!({ "phase": "usage", "tokens": tokens }),
                 );
             }
             WorkerEvent::Final { text } => {

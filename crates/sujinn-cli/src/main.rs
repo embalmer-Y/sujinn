@@ -62,6 +62,23 @@ enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// 查看和修改设置
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
+    /// 查看和处理审批
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsAction,
+    },
+    /// 查看审计记录
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+    /// 查看密钥是否已设置（不返回值）
+    Secrets { names: Vec<String> },
     /// 交互式聊天，输入 /exit 退出
     Chat,
     /// 用配对链接换取设备令牌并保存
@@ -125,6 +142,50 @@ enum ProjectsAction {
         clear_shared_dirs: bool,
         #[arg(long)]
         clear_copy_files: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettingsAction {
+    /// 列出设置（生效值和默认值）
+    List {
+        /// 按键前缀过滤，例如 memory.
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// 查看指定键
+    Get { keys: Vec<String> },
+    /// 修改设置；省略 value 表示恢复默认
+    Set { key: String, value: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum AuditAction {
+    /// 列出最近的审计记录
+    List {
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalsAction {
+    /// 列出审批
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long = "task")]
+        task_id: Option<String>,
+    },
+    /// 记录用户的决定：approve 或 reject
+    Resolve {
+        approval_id: String,
+        /// approve 或 reject
+        decision: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -209,6 +270,23 @@ async fn main() -> Result<()> {
         Command::Memory { action } => {
             let mut client = Client::connect(server, token).await?;
             memory(&mut client, action, cli.json).await
+        }
+        Command::Settings { action } => {
+            let mut client = Client::connect(server, token).await?;
+            settings_cli(&mut client, action, cli.json).await
+        }
+        Command::Approvals { action } => {
+            let mut client = Client::connect(server, token).await?;
+            approvals_cli(&mut client, action, cli.json).await
+        }
+        Command::Audit { action } => {
+            let mut client = Client::connect(server, token).await?;
+            let AuditAction::List { action, limit } = action;
+            audit_cli(&mut client, action, limit, cli.json).await
+        }
+        Command::Secrets { names } => {
+            let mut client = Client::connect(server, token).await?;
+            secrets_cli(&mut client, names, cli.json).await
         }
         Command::Chat => {
             let mut client = Client::connect(server, token).await?;
@@ -638,6 +716,155 @@ fn print_task(detail: &TaskDetail) {
             println!("      结果：{short}");
         }
     }
+}
+
+async fn settings_cli(client: &mut Client, action: SettingsAction, raw: bool) -> Result<()> {
+    match action {
+        SettingsAction::List { prefix } => {
+            let value = client
+                .request(SETTINGS_GET, json!({ "prefix": prefix }))
+                .await?;
+            if raw {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
+            let result: SettingsGetResult = serde_json::from_value(value)?;
+            for item in result.settings {
+                let edited = if item.updated_by.is_some() { "*" } else { " " };
+                println!(
+                    "{edited} {} = {}  (默认 {})",
+                    item.key,
+                    item.value,
+                    item.default.unwrap_or_default()
+                );
+            }
+        }
+        SettingsAction::Get { keys } => {
+            let value = client
+                .request(SETTINGS_GET, json!({ "keys": keys }))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        SettingsAction::Set { key, value } => {
+            let response = client
+                .request(SETTINGS_SET, json!({ "key": key, "value": value }))
+                .await?;
+            if raw {
+                println!("{}", serde_json::to_string_pretty(&response)?);
+                return Ok(());
+            }
+            let result: SettingsSetResult = serde_json::from_value(response)?;
+            println!("{} = {}", result.key, result.value.unwrap_or_default());
+        }
+    }
+    Ok(())
+}
+
+async fn approvals_cli(client: &mut Client, action: ApprovalsAction, raw: bool) -> Result<()> {
+    match action {
+        ApprovalsAction::List { status, task_id } => {
+            let value = client
+                .request(
+                    APPROVALS_LIST,
+                    json!({ "status": status, "task_id": task_id }),
+                )
+                .await?;
+            if raw {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
+            let result: ApprovalListResult = serde_json::from_value(value)?;
+            for approval in result.approvals {
+                println!(
+                    "{}  {:<10}  {:<12}  {}{}",
+                    approval.id,
+                    approval.status,
+                    approval.kind,
+                    approval.title,
+                    approval
+                        .task_id
+                        .map(|task| format!("  task={task}"))
+                        .unwrap_or_default()
+                );
+                if let Some(detail) = &approval.detail {
+                    let short: String = detail.chars().take(300).collect();
+                    println!("    {short}");
+                }
+            }
+        }
+        ApprovalsAction::Resolve {
+            approval_id,
+            decision,
+            reason,
+        } => {
+            let approved = match decision.trim().to_lowercase().as_str() {
+                "approve" | "approved" | "yes" | "ok" => true,
+                "reject" | "rejected" | "no" => false,
+                other => bail!("decision must be approve or reject (got {other})"),
+            };
+            let value = client
+                .request(
+                    APPROVALS_RESOLVE,
+                    json!({ "approval_id": approval_id, "approved": approved, "reason": reason }),
+                )
+                .await?;
+            if raw {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
+            let result: ApprovalResolveResult = serde_json::from_value(value)?;
+            println!("{}: {}", result.approval.id, result.approval.status);
+        }
+    }
+    Ok(())
+}
+
+async fn audit_cli(
+    client: &mut Client,
+    action: Option<String>,
+    limit: u32,
+    raw: bool,
+) -> Result<()> {
+    let value = client
+        .request(AUDIT_LIST, json!({ "action": action, "limit": limit }))
+        .await?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    let result: AuditListResult = serde_json::from_value(value)?;
+    for entry in result.entries {
+        println!(
+            "{}  {}  {}  {}  {}",
+            entry.id,
+            entry.ts,
+            entry.actor,
+            entry.action,
+            entry.target.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+async fn secrets_cli(client: &mut Client, names: Vec<String>, raw: bool) -> Result<()> {
+    let names = if names.is_empty() { None } else { Some(names) };
+    let value = client
+        .request(SECRETS_STATUS, json!({ "names": names }))
+        .await?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    let result: SecretsStatusResult = serde_json::from_value(value)?;
+    for secret in result.secrets {
+        println!(
+            "{}  {}  {}",
+            secret.name,
+            if secret.set { "set" } else { "unset" },
+            secret.source
+        );
+    }
+    Ok(())
 }
 
 async fn memory(client: &mut Client, action: MemoryAction, raw: bool) -> Result<()> {

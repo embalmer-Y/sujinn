@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use sujinn_proto::methods::*;
 
-use crate::{CoreError, Db, EventLog, Paths, Result, now_ms};
+use crate::{CoreError, Db, EventLog, Paths, Result, Secrets, now_ms};
 use embed::{Embedder, QueryVector};
 use history::MemoryFiles;
 use scoring::{
@@ -125,6 +125,7 @@ pub struct Memory {
     events: Arc<EventLog>,
     jieba: Arc<Jieba>,
     pub(crate) embedder: Embedder,
+    pub(crate) secrets: Secrets,
     pub(crate) consolidation_lock: tokio::sync::Mutex<()>,
     write_lock: Mutex<()>,
 }
@@ -135,12 +136,14 @@ impl Memory {
         if let Err(error) = files.ensure() {
             tracing::warn!("cannot prepare the memory directory: {error}");
         }
+        let secrets = Secrets::for_home(&paths.home);
         Self {
             files,
             db,
             events,
             jieba: Arc::new(Jieba::new()),
-            embedder: Embedder::new(),
+            embedder: Embedder::new(secrets.clone()),
+            secrets,
             consolidation_lock: tokio::sync::Mutex::new(()),
             write_lock: Mutex::new(()),
         }
