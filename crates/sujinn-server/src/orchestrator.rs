@@ -441,6 +441,8 @@ pub struct Orchestrator {
     lead: Arc<Lead>,
     /// 正在执行的子任务，用来在暂停/取消时给它们发取消信号。
     runs: Arc<Mutex<HashMap<String, RunEntry>>>,
+    /// 六层记忆；worker 启动时注入。
+    memory: Arc<sujinn_core::memory::Memory>,
 }
 
 struct RunEntry {
@@ -502,6 +504,7 @@ impl Orchestrator {
         events: Arc<EventLog>,
         adapters: Arc<Adapters>,
         lead: Arc<Lead>,
+        memory: Arc<sujinn_core::memory::Memory>,
     ) -> Arc<Self> {
         let orchestrator = Arc::new(Self {
             paths,
@@ -510,6 +513,7 @@ impl Orchestrator {
             adapters,
             lead,
             runs: Arc::new(Mutex::new(HashMap::new())),
+            memory,
         });
         if let Err(error) = orchestrator.recover_interrupted() {
             tracing::error!("cannot recover interrupted subtasks: {error}");
@@ -2625,11 +2629,26 @@ impl Orchestrator {
         };
 
         let work_dir = task_work_dir(&task);
+        let memory_query = format!(
+            "{} {} {} {}",
+            task.title, task.goal, subtask.title, subtask.description
+        );
+        let memory_context = match self.memory.worker_context(&memory_query).await {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!("cannot build the worker memory context: {error}");
+                String::new()
+            }
+        };
+        let mut prompt = worker_prompt(&task, &subtask, note.as_deref(), &work_dir);
+        if !memory_context.is_empty() {
+            prompt = format!("{memory_context}\n\n{prompt}");
+        }
         let request = WorkerRequest {
             bot_id: bot.id.clone(),
             subtask_id: subtask.id.clone(),
             cwd: std::path::PathBuf::from(&work_dir),
-            prompt: worker_prompt(&task, &subtask, note.as_deref(), &work_dir),
+            prompt,
             system_prompt: worker_system_prompt(&bot),
             session_id: prior_session,
             permission: if bot.permission == "write" {

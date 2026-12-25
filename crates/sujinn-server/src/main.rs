@@ -11,6 +11,7 @@ use serde_json::json;
 use sujinn_adapters::{
     Adapters, AgentAdapter, DenyAll, DshAdapter, McpServerConfig, PermissionDecider, StubAdapter,
 };
+use sujinn_core::memory::Memory;
 use sujinn_core::{AuthStore, Db, EventLog, InstanceLock, Paths};
 use sujinn_proto::pairing;
 use tokio_util::sync::CancellationToken;
@@ -174,7 +175,15 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
             "--no-unix: the lead's MCP server connects over the Unix socket and will not work"
         );
     }
-    let lead = lead::Lead::spawn(lead_adapter, &paths, db.clone(), events.clone(), mcp);
+    let memory = Arc::new(Memory::new(&paths, db.clone(), events.clone()));
+    let lead = lead::Lead::spawn(
+        lead_adapter,
+        &paths,
+        db.clone(),
+        events.clone(),
+        memory.clone(),
+        mcp,
+    );
     let adapters = Arc::new(Adapters::new(vec![stub.clone(), dsh.clone()]));
     let orchestrator = orchestrator::Orchestrator::spawn(
         paths.clone(),
@@ -182,7 +191,19 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
         events.clone(),
         adapters,
         lead.clone(),
+        memory.clone(),
     );
+    // 记忆整合的后台检查：是否到 30 条用户消息或空闲 3 小时由 Memory 自己判断。
+    let consolidator = memory.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            consolidator.tick().await;
+        }
+    });
     let state = Arc::new(AppState::new(
         paths.clone(),
         db,
@@ -192,6 +213,7 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
         vec![stub, dsh],
         lead,
         orchestrator,
+        memory,
     ));
 
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind, args.port)).await?;

@@ -7,15 +7,20 @@ description = "sujinn 的领域与存储层：路径、数据库、事件日志�
 
 [dependencies]
 sujinn-proto = { workspace = true }
+chrono = { workspace = true }
 fs2 = { workspace = true }
 hex = { workspace = true }
+jieba-rs = { workspace = true }
 rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

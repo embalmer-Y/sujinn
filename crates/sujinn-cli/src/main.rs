@@ -57,6 +57,11 @@ enum Command {
         #[command(subcommand)]
         action: ProjectsAction,
     },
+    /// 查看和管理六层长期记忆
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// 交互式聊天，输入 /exit 退出
     Chat,
     /// 用配对链接换取设备令牌并保存
@@ -123,6 +128,53 @@ enum ProjectsAction {
     },
 }
 
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// 列出记忆和各层统计
+    List {
+        /// all、semantic、lessons、episodic、preferences、projects、history
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// 按主题检索记忆
+    Recall {
+        query: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// 写入一条语义事实（pref.*、project.*、user.*）
+    Write {
+        key: String,
+        value: String,
+        #[arg(long)]
+        confidence: Option<f64>,
+    },
+    /// 添加一条教训
+    Lesson {
+        rule: String,
+        #[arg(long)]
+        negative: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// 遗忘记忆
+    Forget {
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// 手动触发整合（auto、messages 或 idle）
+    Consolidate {
+        #[arg(long)]
+        mode: Option<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -153,6 +205,10 @@ async fn main() -> Result<()> {
         Command::Projects { action } => {
             let mut client = Client::connect(server, token).await?;
             projects(&mut client, action, cli.json).await
+        }
+        Command::Memory { action } => {
+            let mut client = Client::connect(server, token).await?;
+            memory(&mut client, action, cli.json).await
         }
         Command::Chat => {
             let mut client = Client::connect(server, token).await?;
@@ -582,6 +638,132 @@ fn print_task(detail: &TaskDetail) {
             println!("      结果：{short}");
         }
     }
+}
+
+async fn memory(client: &mut Client, action: MemoryAction, raw: bool) -> Result<()> {
+    let (method, params) = match action {
+        MemoryAction::List { kind, limit } => {
+            (MEMORY_LIST, json!({ "kind": kind, "limit": limit }))
+        }
+        MemoryAction::Recall { query, limit } => {
+            (MEMORY_RECALL, json!({ "query": query, "limit": limit }))
+        }
+        MemoryAction::Write {
+            key,
+            value,
+            confidence,
+        } => {
+            let value: Value = serde_json::from_str(&value).unwrap_or(Value::String(value));
+            (
+                MEMORY_WRITE,
+                json!({ "key": key, "value": value, "confidence": confidence }),
+            )
+        }
+        MemoryAction::Lesson {
+            rule,
+            negative,
+            category,
+        } => (
+            MEMORY_LESSONS_ADD,
+            json!({ "rule": rule, "negative": negative, "category": category }),
+        ),
+        MemoryAction::Forget { key, id, query } => (
+            MEMORY_FORGET,
+            json!({ "key": key, "id": id, "query": query }),
+        ),
+        MemoryAction::Consolidate { mode } => (MEMORY_CONSOLIDATE, json!({ "mode": mode })),
+    };
+    let value = client.request(method, params).await?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    match method {
+        MEMORY_LIST => {
+            let result: MemoryListResult = serde_json::from_value(value)?;
+            let stats = &result.stats;
+            println!(
+                "semantic {}  lessons {}  episodic {}  history days {}  pending {}",
+                stats.semantic_count,
+                stats.lesson_count,
+                stats.episodic_count,
+                stats.history_days,
+                stats.pending_user_messages
+            );
+            if let Some(preferences) = &result.preferences {
+                println!("\n[preferences]\n{preferences}");
+            }
+            if let Some(projects) = &result.projects {
+                println!("\n[projects]\n{projects}");
+            }
+            if let Some(history) = &result.history
+                && !history.is_empty()
+            {
+                println!("\n[history]\n{history}");
+            }
+            for record in &result.semantic {
+                println!("semantic  {} = {}", record.key, record.value);
+            }
+            for lesson in &result.lessons {
+                print!("lesson    {}  [{}]", lesson.key, lesson.category);
+                if let Some(negative) = &lesson.negative {
+                    print!("  NOT: {negative}");
+                }
+                println!("\n          {}", lesson.rule);
+            }
+            for episode in &result.episodic {
+                let short: String = episode.text.chars().take(200).collect();
+                println!(
+                    "episodic  {}  importance={:.2}  {}",
+                    episode.id, episode.importance, short
+                );
+            }
+        }
+        MEMORY_RECALL => {
+            let result: MemoryRecallResult = serde_json::from_value(value)?;
+            println!("{}", result.prompt);
+        }
+        MEMORY_WRITE => {
+            let result: MemoryWriteResult = serde_json::from_value(value)?;
+            println!("{}: {}", result.status, result.key);
+            if let Some(reason) = &result.reason {
+                println!("  {reason}");
+            }
+        }
+        MEMORY_LESSONS_ADD => {
+            let result: MemoryLessonResult = serde_json::from_value(value)?;
+            println!("{}: {}", result.status, result.lesson.key);
+            if let Some(reason) = &result.reason {
+                println!("  {reason}");
+            }
+        }
+        MEMORY_FORGET => {
+            let result: MemoryForgetResult = serde_json::from_value(value)?;
+            println!("forgot {} item(s)", result.count);
+            for item in &result.forgotten {
+                println!("  {item}");
+            }
+        }
+        MEMORY_CONSOLIDATE => {
+            let result: MemoryConsolidateResult = serde_json::from_value(value)?;
+            println!(
+                "{}: ran={} semantic={} episodic={} lessons={}",
+                result.mode,
+                result.ran,
+                result.semantic_written,
+                result.episodic_written,
+                result.lessons_written
+            );
+            if let Some(reason) = &result.reason {
+                println!("  {reason}");
+            }
+            if let Some(entry) = &result.history_entry {
+                println!("  history: {entry}");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn pair(link: &str, label: Option<String>) -> Result<()> {

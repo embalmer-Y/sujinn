@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use sujinn_adapters::AgentAdapter;
+use sujinn_core::memory::Memory;
 use sujinn_core::{Db, EventLog, Paths};
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +42,8 @@ pub struct AppState {
     pub lead: Arc<Lead>,
     /// 任务编排器。
     pub orchestrator: Arc<Orchestrator>,
+    /// 六层记忆。
+    pub memory: Arc<Memory>,
     /// 设备 → 它当前打开的连接，用于撤销时立即断开。
     connections: Mutex<HashMap<String, Vec<(u64, CancellationToken)>>>,
     next_connection_id: AtomicUsize,
@@ -61,6 +64,7 @@ impl AppState {
         backends: Vec<Arc<dyn AgentAdapter>>,
         lead: Arc<Lead>,
         orchestrator: Arc<Orchestrator>,
+        memory: Arc<Memory>,
     ) -> Self {
         Self {
             paths,
@@ -73,6 +77,7 @@ impl AppState {
             backends,
             lead,
             orchestrator,
+            memory,
             connections: Mutex::new(HashMap::new()),
             next_connection_id: AtomicUsize::new(1),
             active: AtomicUsize::new(0),
@@ -242,13 +247,22 @@ mod tests {
 
     fn state(options: ServerOptions) -> AppState {
         use sujinn_adapters::{Adapters, StubAdapter};
+        use sujinn_core::memory::Memory;
 
         let db = Arc::new(Db::open_in_memory().unwrap());
         let events = Arc::new(EventLog::new(db.clone()));
         let auth = Arc::new(ServerAuth::new(db.clone()));
         let paths = Paths::resolve(Some(std::path::Path::new("/tmp/sujinn-test"))).unwrap();
+        let memory = Arc::new(Memory::new(&paths, db.clone(), events.clone()));
         let stub: Arc<dyn AgentAdapter> = Arc::new(StubAdapter);
-        let lead = Lead::spawn(stub.clone(), &paths, db.clone(), events.clone(), None);
+        let lead = Lead::spawn(
+            stub.clone(),
+            &paths,
+            db.clone(),
+            events.clone(),
+            memory.clone(),
+            None,
+        );
         let adapters = Arc::new(Adapters::new(vec![stub.clone()]));
         let orchestrator = Orchestrator::spawn(
             paths.clone(),
@@ -256,6 +270,7 @@ mod tests {
             events.clone(),
             adapters,
             lead.clone(),
+            memory.clone(),
         );
         AppState::new(
             paths,
@@ -266,6 +281,7 @@ mod tests {
             vec![stub],
             lead,
             orchestrator,
+            memory,
         )
     }
 

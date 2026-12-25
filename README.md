@@ -18,6 +18,8 @@ M3 已完成：任务计划按复杂度（trivial / simple / moderate / complex�
 
 M4 已完成：git 仓库项目的每个任务在独立 worktree 和分支里执行。主 Bot 可以在任务完成后看 diff、让用户选择合并到 base 分支、保留分支或丢弃；冲突时任务暂停并保留 worktree。支持 `projects.*` 项目和 `tasks.diff` / `tasks.merge`；任务看板显示分支和改动；worktree 支持共享软链目录和复制的被忽略文件。
 
+M5 已完成：六层记忆——偏好（`preferences.md`）、项目（`projects.md`）、近期历史（`history/*.md`）、语义事实、情景片段和教训。语义/情景/教训存 SQLite（迁移 7），写入前做提示注入筛查；检索支持关键词回退、向量混合检索、情景衰减和 MMR，以及 jieba 预分词的 FTS5。每 30 条用户消息和空闲 3 小时各触发一次整合（一次 DSH 无头调用，要求 JSON），首轮/子任务开始/每轮增量注入记忆。新增 `memory.*` RPC、MCP 工具和 `sujinn memory` 命令。
+
 ## 构建与运行
 
 需要 Rust 工具链和 C 编译器（rusqlite 内置 SQLite）。
@@ -39,6 +41,14 @@ cargo run -p sujinn-cli -- projects list
 cargo run -p sujinn-cli -- tasks diff <task-id>
 cargo run -p sujinn-cli -- tasks merge <task-id> --action merge
 
+# 记忆：查看、召回、写入、教训、遗忘、手动整合
+cargo run -p sujinn-cli -- memory list
+cargo run -p sujinn-cli -- memory recall "回复风格"
+cargo run -p sujinn-cli -- memory write pref.reply_style "短回复"
+cargo run -p sujinn-cli -- memory lesson "回答先给结论" --negative "不要先铺垫" --category preference
+cargo run -p sujinn-cli -- memory forget --query "回复风格"
+cargo run -p sujinn-cli -- memory consolidate
+
 # 远程设备：先在服务端生成配对链接，再在客户端换票
 cargo run -p sujinn-server -- pair
 cargo run -p sujinn-cli -- pair 'sujinn://pair?endpoint=ws://host:8787/rpc&ticket=...'
@@ -52,7 +62,7 @@ cd web && pnpm install && pnpm build
 
 主 Bot 默认用 `dsh` 后端（需要本机有 `dsh` 并在它的 Models 页或环境变量里配好模型密钥）；没有 `dsh` 时自动退回 `stub`（原样回显）。可用 `--lead stub|dsh` 指定。DSH 每轮执行都写一份私有 Cordis patch，不改用户的 DSH profile。
 
-主 Bot 的编排工具来自同目录的 `sujinn-mcp`（`cargo build` 会一起构建）；找不到时会警告，主 Bot 只能聊天。可以用 `SUJINN_MCP_BIN` 指定路径。这个 MCP 进程拿的是受限令牌（只能调项目、Bot、任务和子任务方法），不是本机全权令牌。
+主 Bot 的编排工具来自同目录的 `sujinn-mcp`（`cargo build` 会一起构建）；找不到时会警告，主 Bot 只能聊天。可以用 `SUJINN_MCP_BIN` 指定路径。这个 MCP 进程拿的是受限令牌（只能调项目、Bot、任务、子任务和记忆方法），不是本机全权令牌。
 
 任务工作区：cwd 在 git 仓库里的任务会自动登记项目并创建 worktree（`$SUJINN_HOME/worktrees/<project>/<task-slug>`，分支 `<workspace.branch_prefix><task-slug>`，默认 `sujinn/`）；普通文件夹任务原地执行。worker 不提交，服务端在任务验收后把 worktree 的改动提交到任务分支；全部子任务通过后任务进入 `awaiting_merge`，由用户选择合并、保留分支或丢弃。`workspace.worktree_root`、`workspace.branch_prefix`、`workspace.cleanup_days`（默认 7 天）可配置；合并后的分支到期后自动清理。共享 `shared_dirs` 用软链、`copy_files` 用复制，都要求在 `projects.configure` 时确认是 gitignore 路径。
 
@@ -66,5 +76,22 @@ cd web && pnpm install && pnpm build
 | `task_update_plan` `task_pause` `task_resume` `task_cancel` | 重规划、暂停、恢复、取消任务 |
 | `task_diff` `task_merge` | 查看隔离分支的改动；合并、保留分支或丢弃（merge / keep / discard） |
 | `subtask_get` `subtask_accept` `subtask_retry` `subtask_send` | 查看、验收通过、退回重做、补充要求 |
+| `memory_recall` `memory_write` `memory_lessons_add` `memory_list` `memory_forget` | 检索、写入语义事实、添加教训、查看或遗忘长期记忆 |
 
 说明：M3 的任务创建后立即派发（审批闸门在 M6）；子任务在任务的 `cwd` 里直接执行（worktree 隔离在 M4）；主 Bot 和 worker 的 DSH 权限请求默认拒绝，等 M6 接入策略引擎。主 Bot 调 `task_create` 时 `complexity` 必填，系统按复杂度表校验（协议字段对旧客户端保持可选）；失败的子任务会自动重试，次数用 `limits.max_attempts` 配置（默认 2，含第一次）。
+
+## 记忆
+
+记忆文件在 `$SUJINN_HOME/memory/`：`preferences.md`、`projects.md`、`history/YYYY-MM-DD.md`。语义事实（`pref.*`、`project.*`、`user.*`）、情景和教训（`lesson.*`）在 SQLite 的 `memory_*` 表里。用户明示写入固定置信度 1.0；LLM 整合写入需要置信度 ≥ 0.8。检索默认用 jieba 预分词的 FTS5 关键词；配置了嵌入提供者后，语义用 `0.6·向量 + 0.4·关键词`，情景按 `cosine × (0.7 + 0.3·importance) × exp(−0.03·days)` 排序后做 MMR，低于原始 cosine 门槛的会被过滤。
+
+嵌入提供者用设置项切换：
+
+```bash
+# 默认 local 需要 embed-local 特性（本构建没有，自动退回关键词）
+# 可选 api / ollama / none
+sqlite3 "$SUJINN_HOME/sujinn.db" "INSERT OR REPLACE INTO settings (key,value,updated_at,updated_by) VALUES ('memory.embedding_provider','ollama',$(date +%s%3N),'user');"
+```
+
+设置也可以直接写 `settings` 表（要有 `sqlite3` 命令；服务端还没有 `settings.set` 的 RPC，M6 会提供带审计的设置接口）。`api` 提供者读 `SUJINN_MEMORY_EMBEDDING_API_KEY`（或启动 sujinnd 时注入环境变量），`memory.embedding_api_url`、`memory.embedding_api_model` 指定地址和模型；`ollama` 用 `memory.ollama_url`、`memory.ollama_model`（默认 `http://127.0.0.1:11434`、`qwen3-embedding:0.6b`）。嵌入失败会自动降级为关键词检索，不会阻塞对话。
+
+整合的后台检查每 60 秒跑一次：待整合用户消息达到 `memory.consolidate_every_messages`（默认 30）时整合偏好、项目、语义；空闲达到 `memory.idle_consolidate_secs`（默认 3 小时）时整合历史、情景和隐含教训。整合使用 `dsh --profile headless --permission-mode read-only --approval-policy never`；没有 DSH 或没有模型密钥时只记录错误、游标不前进。`SUJINN_DSH_BIN` 可指定 dsh 路径；`sujinn memory consolidate` 可手动触发。

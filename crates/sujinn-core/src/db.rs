@@ -170,6 +170,45 @@ const MIGRATIONS: &[(i64, &str)] = &[
         CREATE INDEX tasks_project ON tasks(project_id);
         "#,
     ),
+    (
+        7,
+        r#"
+        CREATE TABLE memory_semantic (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            confidence REAL NOT NULL DEFAULT 0.5,
+            source TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            embedding BLOB,
+            is_deleted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX memory_semantic_updated ON memory_semantic(updated_at);
+        CREATE TABLE memory_episodic (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            embedding BLOB,
+            tags TEXT NOT NULL DEFAULT '[]',
+            importance REAL NOT NULL DEFAULT 0.5,
+            created_at INTEGER NOT NULL,
+            last_accessed_at INTEGER,
+            source TEXT,
+            is_deleted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX memory_episodic_created ON memory_episodic(created_at);
+        CREATE TABLE memory_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE VIRTUAL TABLE memory_fts USING fts5(
+            kind UNINDEXED,
+            ref_id UNINDEXED,
+            content,
+            tokenize = 'unicode61'
+        );
+        "#,
+    ),
 ];
 
 /// SQLite 封装。一个连接加一把锁：查询都很小，够用；写操作由调用方串行化。
@@ -281,20 +320,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sujinn.db");
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
         let tables: i64 = db
             .with(|conn| {
                 Ok(conn.query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('events','messages','settings','audit','devices','pairing_offers','bots','tasks','subtasks','attempts','projects')",
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('events','messages','settings','audit','devices','pairing_offers','bots','tasks','subtasks','attempts','projects','memory_semantic','memory_episodic','memory_meta','memory_fts')",
                     [],
                     |row| row.get(0),
                 )?)
             })
             .unwrap();
-        assert_eq!(tables, 11);
+        assert_eq!(tables, 15);
     }
 
     #[test]

@@ -80,6 +80,10 @@ fn idempotent_method(method: &str) -> bool {
             | SUBTASKS_ACCEPT
             | SUBTASKS_RETRY
             | SUBTASKS_SEND
+            | MEMORY_WRITE
+            | MEMORY_LESSONS_ADD
+            | MEMORY_FORGET
+            | MEMORY_CONSOLIDATE
     )
 }
 
@@ -129,6 +133,61 @@ struct BotUpdateInput {
     reasoning_effort: Option<String>,
     #[serde(default)]
     permission: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MemoryRecallInput {
+    /// 要回忆的主题或问题
+    query: String,
+    /// 每层最多返回多少条，可选
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MemoryWriteInput {
+    /// 键：以 pref.、project. 或 user. 开头，只能用小写字母、数字、点和下划线
+    key: String,
+    /// 值：字符串、数字或布尔值（不要对象或数组）
+    value: Value,
+    /// 置信度 0–1，可选；用户明示时按 1.0 处理
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MemoryLessonsAddInput {
+    /// 规则：以后要遵守的做法
+    rule: String,
+    /// 反例或不该做的事，可选
+    #[serde(default)]
+    negative: Option<String>,
+    /// 分类：tool、preference 或 knowledge，默认 knowledge
+    #[serde(default)]
+    category: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MemoryListInput {
+    /// all、semantic、lessons、episodic、preferences、projects 或 history
+    #[serde(default)]
+    kind: Option<String>,
+    /// 每类最多返回多少条，可选
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MemoryForgetInput {
+    /// 要遗忘的语义键或教训键，可选
+    #[serde(default)]
+    key: Option<String>,
+    /// 要遗忘的情景 id，可选
+    #[serde(default)]
+    id: Option<String>,
+    /// 按文字查找并遗忘（语义键/值、教训规则或情景文本包含这段文字），可选
+    #[serde(default)]
+    query: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -571,13 +630,92 @@ impl Sujinn {
         )
         .await
     }
+
+    #[tool(
+        name = "memory_recall",
+        description = "按主题检索长期记忆，返回偏好、项目、近期历史、语义事实、教训和情景片段，以及可直接引用的注入文本。"
+    )]
+    async fn memory_recall(
+        &self,
+        Parameters(input): Parameters<MemoryRecallInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            MEMORY_RECALL,
+            json!({ "query": input.query, "limit": input.limit }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "memory_write",
+        description = "写入一条长期语义事实（key 以 pref.、project. 或 user. 开头）。只在用户明确说「记住 X」或明确确认某条事实时调用。"
+    )]
+    async fn memory_write(
+        &self,
+        Parameters(input): Parameters<MemoryWriteInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            MEMORY_WRITE,
+            json!({ "key": input.key, "value": input.value, "confidence": input.confidence }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "memory_lessons_add",
+        description = "添加一条教训（用户明确教给你的规则，例如「以后都 Y」「不要 Z」）。只在用户明确要求记住时调用；不要从你自己的推断写入。"
+    )]
+    async fn memory_lessons_add(
+        &self,
+        Parameters(input): Parameters<MemoryLessonsAddInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            MEMORY_LESSONS_ADD,
+            json!({
+                "rule": input.rule,
+                "negative": input.negative,
+                "category": input.category,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "memory_list",
+        description = "列出长期记忆（可按 all、semantic、lessons、episodic、preferences、projects、history 过滤），并返回各层统计。"
+    )]
+    async fn memory_list(
+        &self,
+        Parameters(input): Parameters<MemoryListInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            MEMORY_LIST,
+            json!({ "kind": input.kind, "limit": input.limit }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "memory_forget",
+        description = "遗忘记忆：按 key（语义/教训键）、id（情景 id）或 query（文字匹配）删除。用户明确说「忘掉 X」时使用。"
+    )]
+    async fn memory_forget(
+        &self,
+        Parameters(input): Parameters<MemoryForgetInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(
+            MEMORY_FORGET,
+            json!({ "key": input.key, "id": input.id, "query": input.query }),
+        )
+        .await
+    }
 }
 
 #[tool_handler]
 impl ServerHandler for Sujinn {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("sujinn 的编排工具：管理 Bot、任务与子任务。方法是异步的，子任务完成后会以 [系统事件] 消息通知你。")
+            .with_instructions("sujinn 的编排工具：管理 Bot、任务与子任务，以及长期记忆。方法是异步的，子任务完成后会以 [系统事件] 消息通知你。")
             .with_server_info(rmcp::model::Implementation::new(
                 "sujinn-mcp",
                 env!("CARGO_PKG_VERSION"),
@@ -628,6 +766,11 @@ mod tests {
             "subtask_accept",
             "subtask_retry",
             "subtask_send",
+            "memory_recall",
+            "memory_write",
+            "memory_lessons_add",
+            "memory_list",
+            "memory_forget",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),

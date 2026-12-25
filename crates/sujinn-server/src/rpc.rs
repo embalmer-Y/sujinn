@@ -92,6 +92,12 @@ pub fn authorize(principal: &Principal, method: &str) -> Result<(), RpcError> {
                 | SUBTASKS_ACCEPT
                 | SUBTASKS_RETRY
                 | SUBTASKS_SEND
+                | MEMORY_RECALL
+                | MEMORY_WRITE
+                | MEMORY_LESSONS_ADD
+                | MEMORY_LIST
+                | MEMORY_FORGET
+                | MEMORY_CONSOLIDATE
         ),
         Principal::Device { .. } => !matches!(method, PAIRING_CREATE_OFFER | AUTH_LIST_DEVICES),
         Principal::Ticket { .. } => {
@@ -174,6 +180,10 @@ fn idempotent_method(method: &str) -> bool {
             | SUBTASKS_ACCEPT
             | SUBTASKS_RETRY
             | SUBTASKS_SEND
+            | MEMORY_WRITE
+            | MEMORY_LESSONS_ADD
+            | MEMORY_FORGET
+            | MEMORY_CONSOLIDATE
     )
 }
 
@@ -215,6 +225,12 @@ async fn execute(
         SUBTASKS_ACCEPT => state.orchestrator.subtasks_accept(params),
         SUBTASKS_RETRY => state.orchestrator.subtasks_retry(params),
         SUBTASKS_SEND => state.orchestrator.subtasks_send(params),
+        MEMORY_RECALL => memory_recall(state, params).await,
+        MEMORY_WRITE => memory_write(state, params).await,
+        MEMORY_LESSONS_ADD => memory_lessons_add(state, params).await,
+        MEMORY_LIST => memory_list(state, params),
+        MEMORY_FORGET => memory_forget(state, params),
+        MEMORY_CONSOLIDATE => memory_consolidate(state, params).await,
         other => Err(RpcError::new(
             "method_not_found",
             format!("unknown method: {other}"),
@@ -234,6 +250,79 @@ async fn status_get(state: &Arc<AppState>) -> Result<Value, RpcError> {
         last_event_id: state.events.last_id().map_err(internal)?,
         messages: sujinn_core::messages::count(&state.db).map_err(internal)?,
     })
+}
+
+// ── M5：六层记忆 ─────────────────────────────────────────────────────
+
+async fn memory_recall(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: MemoryRecallParams = parse(params)?;
+    let result = state
+        .memory
+        .recall(&params.query, params.limit)
+        .await
+        .map_err(memory_error)?;
+    to_value(result)
+}
+
+async fn memory_write(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: MemoryWriteParams = parse(params)?;
+    // 通过 RPC/MCP 写入的语义事实视为用户明示（主 Bot 只在用户明确要求时调用）。
+    let result = state
+        .memory
+        .write_semantic(
+            &params.key,
+            &params.value,
+            params.confidence,
+            sujinn_core::memory::USER_EXPLICIT,
+        )
+        .await
+        .map_err(memory_error)?;
+    to_value(result)
+}
+
+async fn memory_lessons_add(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: MemoryLessonsAddParams = parse(params)?;
+    let result = state
+        .memory
+        .add_lesson(
+            &params.rule,
+            params.negative.as_deref(),
+            params.category.as_deref(),
+            sujinn_core::memory::USER_EXPLICIT,
+        )
+        .await
+        .map_err(memory_error)?;
+    to_value(result)
+}
+
+fn memory_list(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: MemoryListParams = parse(params)?;
+    let result = state.memory.list(&params).map_err(memory_error)?;
+    to_value(result)
+}
+
+fn memory_forget(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: MemoryForgetParams = parse(params)?;
+    let result = state.memory.forget(&params).map_err(memory_error)?;
+    to_value(result)
+}
+
+/// 记忆服务把参数错误报成 `CoreError::Invalid`；对客户端是 invalid_params。
+fn memory_error(error: sujinn_core::CoreError) -> RpcError {
+    match error {
+        sujinn_core::CoreError::Invalid(message) => RpcError::new("invalid_params", message),
+        other => internal(other),
+    }
+}
+
+async fn memory_consolidate(state: &Arc<AppState>, params: Value) -> Result<Value, RpcError> {
+    let params: MemoryConsolidateParams = parse(params)?;
+    let result = state
+        .memory
+        .consolidate(params.mode.as_deref())
+        .await
+        .map_err(memory_error)?;
+    to_value(result)
 }
 
 fn pairing_create_offer(
@@ -580,6 +669,16 @@ mod tests {
         assert!(authorize(&agent, PROJECTS_CONFIGURE).is_ok());
         assert!(authorize(&agent, SUBTASKS_ACCEPT).is_ok());
         assert!(authorize(&agent, STATUS_GET).is_ok());
+        for method in [
+            MEMORY_RECALL,
+            MEMORY_WRITE,
+            MEMORY_LESSONS_ADD,
+            MEMORY_LIST,
+            MEMORY_FORGET,
+            MEMORY_CONSOLIDATE,
+        ] {
+            assert!(authorize(&agent, method).is_ok(), "{method}");
+        }
         for method in [
             PAIRING_CREATE_OFFER,
             AUTH_LIST_DEVICES,

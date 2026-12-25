@@ -2683,3 +2683,292 @@ async fn task_base_ref_is_used_and_merge_requires_that_branch_checked_out() {
         "next\n"
     );
 }
+
+// ── M5：六层记忆 ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn memory_rpc_writes_recalls_lists_forgets_and_emits_events() {
+    let server = Server::start();
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let (mut event_ws, _) = connect_ws(&server, &server.auth_token).await;
+    let subscription = subscribe(&mut event_ws, 1, json!({ "since": 0 })).await;
+
+    let written = request(
+        &mut ws,
+        2,
+        MEMORY_WRITE,
+        json!({ "key": "pref.reply_style", "value": "短回复" }),
+    )
+    .await;
+    assert!(written.ok, "{written:?}");
+    let written: MemoryWriteResult = serde_json::from_value(written.r.unwrap()).unwrap();
+    assert_eq!(written.status, "created");
+    assert_eq!(written.record.unwrap().source, "user_explicit");
+
+    let invalid = request(
+        &mut ws,
+        3,
+        MEMORY_WRITE,
+        json!({ "key": "Not.a.key", "value": "x" }),
+    )
+    .await;
+    assert!(
+        invalid.ok,
+        "a rejected write is a normal result: {invalid:?}"
+    );
+    let invalid: MemoryWriteResult = serde_json::from_value(invalid.r.unwrap()).unwrap();
+    assert_eq!(invalid.status, "rejected");
+    assert!(invalid.reason.is_some());
+
+    let lesson = request(
+        &mut ws,
+        4,
+        MEMORY_LESSONS_ADD,
+        json!({
+            "rule": "回答先给结论",
+            "negative": "不要先铺垫",
+            "category": "preference",
+        }),
+    )
+    .await;
+    let lesson: MemoryLessonResult = serde_json::from_value(lesson.r.unwrap()).unwrap();
+    assert_eq!(lesson.status, "created");
+
+    let recalled = request(&mut ws, 5, MEMORY_RECALL, json!({ "query": "回复 结论" })).await;
+    let recalled: MemoryRecallResult = serde_json::from_value(recalled.r.unwrap()).unwrap();
+    assert!(recalled.prompt.contains("pref.reply_style: 短回复"));
+    assert!(recalled.prompt.contains("回答先给结论"));
+    assert_eq!(recalled.semantic.len(), 1);
+    assert_eq!(recalled.lessons.len(), 1);
+
+    // 订阅者收到 memory.changed 事件。
+    let mut changed = Vec::new();
+    loop {
+        match next_frame(&mut event_ws).await {
+            Frame::Ev(event) => {
+                if event.k == KIND_MEMORY_CHANGED {
+                    changed.push(event);
+                }
+                if changed.len() >= 2 {
+                    break;
+                }
+            }
+            Frame::Res(_) => continue,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert!(changed.iter().any(|event| event.d["layer"] == "semantic"));
+    assert!(changed.iter().any(|event| event.d["layer"] == "lesson"));
+    let unsubscribed = request(
+        &mut event_ws,
+        9,
+        EVENTS_UNSUBSCRIBE,
+        json!({ "subscription_id": subscription.subscription_id }),
+    )
+    .await;
+    assert!(unsubscribed.ok);
+
+    let listed = request(
+        &mut ws,
+        6,
+        MEMORY_LIST,
+        json!({ "kind": "all", "limit": 10 }),
+    )
+    .await;
+    let listed: MemoryListResult = serde_json::from_value(listed.r.unwrap()).unwrap();
+    assert_eq!(listed.stats.semantic_count, 1);
+    assert_eq!(listed.stats.lesson_count, 1);
+    assert!(!listed.lessons.is_empty());
+
+    let forgotten = request(
+        &mut ws,
+        7,
+        MEMORY_FORGET,
+        json!({ "key": "pref.reply_style" }),
+    )
+    .await;
+    let forgotten: MemoryForgetResult = serde_json::from_value(forgotten.r.unwrap()).unwrap();
+    assert_eq!(forgotten.count, 1);
+    let after = request(&mut ws, 8, MEMORY_LIST, json!({ "kind": "semantic" })).await;
+    let after: MemoryListResult = serde_json::from_value(after.r.unwrap()).unwrap();
+    assert!(after.semantic.is_empty());
+
+    let missing = request(&mut ws, 10, MEMORY_FORGET, json!({})).await;
+    assert_eq!(missing.e.unwrap().code, "invalid_params");
+}
+
+#[tokio::test]
+async fn lead_and_worker_prompts_include_memory() {
+    let server = Server::start();
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let written = request(
+        &mut ws,
+        1,
+        MEMORY_WRITE,
+        json!({ "key": "pref.reply_style", "value": "短回复" }),
+    )
+    .await;
+    assert!(written.ok, "{written:?}");
+
+    // 主 Bot 首轮完整注入：stub 会把收到的提示词原样回显。
+    let sent = request(&mut ws, 2, CHAT_SEND, json!({ "text": "你好" })).await;
+    assert!(sent.ok, "{sent:?}");
+    let messages = wait_for_messages(&mut ws, 3, 2).await;
+    let reply = &messages[1].content;
+    assert!(reply.contains("[Semantic Memory"), "{reply}");
+    assert!(reply.contains("pref.reply_style: 短回复"), "{reply}");
+
+    // 之后的轮次只带变化：事实没有变化，不再注入语义事实。
+    let sent = request(&mut ws, 4, CHAT_SEND, json!({ "text": "再来一条" })).await;
+    assert!(sent.ok, "{sent:?}");
+    let messages = wait_for_messages(&mut ws, 5, 4).await;
+    let later = &messages[3].content;
+    assert!(later.contains("[Memory —"), "{later}");
+    assert!(!later.contains("pref.reply_style"), "{later}");
+    assert!(!later.contains("[User Preferences"), "{later}");
+
+    // worker 子任务开始时会注入完整记忆。
+    let project = tempfile::tempdir().unwrap();
+    let bot = create_stub_bot(&mut ws, 6, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 7, &bot.id, project.path(), "加一个功能").await;
+    let subtask_id = created.subtasks[0].id.clone();
+    let detail =
+        wait_for_one_subtask(&mut ws, &created.task.id, &subtask_id, "awaiting_review").await;
+    let result = detail.subtasks[0].result.as_deref().unwrap_or("");
+    assert!(result.contains("[Semantic Memory"), "{result}");
+    assert!(result.contains("pref.reply_style: 短回复"), "{result}");
+}
+
+#[tokio::test]
+async fn memory_consolidation_writes_semantic_and_preferences_once() {
+    let bin = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let script = bin.path().join("fake-dsh");
+    std::fs::write(
+        &script,
+        r##"#!/bin/sh
+cat > /dev/null
+printf '%s\n' '{"preferences_update":"# User Preferences\n\n- 喜欢短回复","semantic":[{"key":"pref.reply_style","value":"短回复","confidence":0.9},{"key":"pref.low","value":"x","confidence":0.2}],"lessons":[{"rule":"不应该出现在 messages 模式","category":"tool"}]}'
+"##,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let server = Server::start_with(
+        home.path(),
+        &[],
+        &[("SUJINN_DSH_BIN", script.to_str().unwrap())],
+    );
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let sent = request(&mut ws, 1, CHAT_SEND, json!({ "text": "以后都用短回复" })).await;
+    assert!(sent.ok, "{sent:?}");
+    wait_for_messages(&mut ws, 2, 2).await;
+
+    let result = request(
+        &mut ws,
+        3,
+        MEMORY_CONSOLIDATE,
+        json!({ "mode": "messages" }),
+    )
+    .await;
+    assert!(result.ok, "{result:?}");
+    let result: MemoryConsolidateResult = serde_json::from_value(result.r.unwrap()).unwrap();
+    assert!(result.ran, "{result:?}");
+    assert_eq!(result.semantic_written, 1, "{result:?}");
+    // messages 模式不写教训。
+    assert_eq!(result.lessons_written, 0);
+
+    let listed = request(&mut ws, 4, MEMORY_LIST, json!({ "kind": "all" })).await;
+    let listed: MemoryListResult = serde_json::from_value(listed.r.unwrap()).unwrap();
+    assert_eq!(listed.semantic.len(), 1);
+    assert_eq!(listed.semantic[0].key, "pref.reply_style");
+    assert!(listed.lessons.is_empty());
+    assert!(
+        listed
+            .preferences
+            .as_deref()
+            .unwrap_or("")
+            .contains("喜欢短回复")
+    );
+    let prefs = std::fs::read_to_string(server.home.join("memory/preferences.md")).unwrap();
+    assert!(prefs.contains("喜欢短回复"), "{prefs}");
+
+    // 游标已经推进：没有新消息时不会再跑。
+    let again = request(
+        &mut ws,
+        5,
+        MEMORY_CONSOLIDATE,
+        json!({ "mode": "messages" }),
+    )
+    .await;
+    assert!(again.ok, "{again:?}");
+    let again: MemoryConsolidateResult = serde_json::from_value(again.r.unwrap()).unwrap();
+    assert!(!again.ran, "{again:?}");
+}
+
+#[tokio::test]
+async fn memory_consolidation_idle_writes_history_episodic_and_lessons() {
+    let bin = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let script = bin.path().join("fake-dsh");
+    std::fs::write(
+        &script,
+        r##"#!/bin/sh
+cat > /dev/null
+printf '%s\n' '{"history_entry":"讨论了记忆系统的层级和写入时机。","episodic":[{"text":"用户希望记忆写入在空闲时自动完成","tags":["memory"],"importance":0.8}],"lessons":[{"rule":"先给结论再展开","negative":"不要先铺垫","category":"preference"}]}'
+"##,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let server = Server::start_with(
+        home.path(),
+        &[],
+        &[("SUJINN_DSH_BIN", script.to_str().unwrap())],
+    );
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let sent = request(&mut ws, 1, CHAT_SEND, json!({ "text": "聊聊记忆系统" })).await;
+    assert!(sent.ok, "{sent:?}");
+    wait_for_messages(&mut ws, 2, 2).await;
+
+    let result = request(&mut ws, 3, MEMORY_CONSOLIDATE, json!({ "mode": "idle" })).await;
+    assert!(result.ok, "{result:?}");
+    let result: MemoryConsolidateResult = serde_json::from_value(result.r.unwrap()).unwrap();
+    assert!(result.ran, "{result:?}");
+    assert_eq!(result.episodic_written, 1, "{result:?}");
+    assert_eq!(result.lessons_written, 1, "{result:?}");
+    assert_eq!(result.semantic_written, 0, "{result:?}");
+    assert!(
+        result
+            .history_entry
+            .as_deref()
+            .unwrap_or("")
+            .contains("记忆系统"),
+        "{result:?}"
+    );
+
+    let listed = request(&mut ws, 4, MEMORY_LIST, json!({ "kind": "all" })).await;
+    let listed: MemoryListResult = serde_json::from_value(listed.r.unwrap()).unwrap();
+    assert_eq!(listed.stats.episodic_count, 1);
+    assert_eq!(listed.stats.lesson_count, 1);
+    assert!(listed.history.unwrap_or_default().contains("记忆系统"));
+    assert_eq!(listed.lessons[0].rule, "先给结论再展开");
+    assert_eq!(listed.lessons[0].negative.as_deref(), Some("不要先铺垫"));
+    assert!(
+        std::fs::read_dir(server.home.join("memory/history"))
+            .unwrap()
+            .count()
+            >= 1
+    );
+
+    // 游标再次推进，没有新消息时不会再跑。
+    let again = request(&mut ws, 5, MEMORY_CONSOLIDATE, json!({ "mode": "idle" })).await;
+    let again: MemoryConsolidateResult = serde_json::from_value(again.r.unwrap()).unwrap();
+    assert!(!again.ran, "{again:?}");
+}

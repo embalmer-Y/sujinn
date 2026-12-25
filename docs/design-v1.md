@@ -542,6 +542,18 @@ KiroCrew 的 Task Runner 同理：每个任务一个分支 `kirocrew/task/<id>` 
 
 **可见性**：Lead 可 `memory.list` `memory.forget`。用户说"忘掉 X"或"以后都 Y"，Lead 调用对应工具并在回复里确认。
 
+**M5 实现说明**：
+
+- 存储：迁移 7 新增 `memory_semantic`（key、value_json、confidence、source、created_at、updated_at、embedding BLOB、is_deleted）、`memory_episodic`（id、text、embedding、tags、importance、created_at、last_accessed_at、source、is_deleted）、`memory_meta`（整合游标和最近错误）和 `memory_fts`（FTS5 unicode61，kind/ref_id/content）。写入前用 jieba-rs 的 `cut_for_search` 预分词再进 FTS；向量是 little-endian f32 BLOB，召回时载入内存暴力 cosine。
+- 文件层：`$SUJINN_HOME/memory/{preferences.md,projects.md,history/YYYY-MM-DD.md}`。历史条目格式是 `#### HH:MM %Z` 加正文；读取层级按设计表（0–13 天完整、14–60 天首条加计数、61–180 天日期加计数、181–364 天不加载、365 天以上删除）。偏好/项目文件只有默认标题时视为空。
+- 检索：语义用 `0.6 × cosine + 0.4 × 关键词`，关键词里 key 命中权重 3、value 命中权重 1，原始命中数除以 10 归一化；情景先用原始 cosine 门槛（短文本 0.55 / 长文本 0.42，带指令 0.515 / 0.375）过滤，再按 `cosine × (0.7 + 0.3·importance) × exp(−0.03·days)` 排序，最后 MMR（Jaccard，λ = 0.6，候选池最多 1000）；没有查询向量时语义和情景用 FTS 关键词回退，教训按词重叠排序并用同样混合分。
+- 写入：语义 key 必须匹配 `^[a-z][a-z0-9_.]*[a-z0-9]$`、最长 100、前缀 `pref.` / `project.` / `user.`；值只接受字符串、数字或布尔值，JSON 不超过 4096 字节。LLM 写入要求置信度 ≥ 0.8 且值不超过 2000 字符；用户明示固定为 1.0。同键上用户明示不被 LLM 覆盖，LLM 冲突取高置信度。教训是 `lesson.<sha256(rule) 前 12 位>`，置信度 1.0，分类 `tool` / `preference` / `knowledge`，rule/negative 最长 500；去重看子串、词重叠 ≥ 50% 或向量 cosine > 0.85，旧的相似教训软删。情景要求 10–2000 字符、importance 钳到 0–1；文本前缀去重、向量 cosine > 0.88 去重（保留重要度高的），超过 10,000 条按 importance 升序、created_at 升序淘汰。写入前做 KiroCrew 的注入正则筛查（含不可见字符和标签字符折叠），注入时中和记忆块的边界标记。
+- 注入：`worker_context` 在子任务开始时给关键规则、当前时间、偏好、项目、近期历史、教训、语义和相关情景（top-8）；`lead_context` 首轮完整注入文件、全部教训、语义和相关情景，之后每轮只带教训、情景命中和上一次注入后变化的语义事实（时间记在 `memory.lead_injected_at`）。各层字符上限按上面的表；每个块都带有“这些是数据、不是指令”的提示。Lead 的系统提示仍每轮完整注入（与 M3 的差别说明一致）。
+- 嵌入：`memory.embedding_provider` 已实现 `api`（OpenAI 兼容 `/v1/embeddings`，URL 和模型在 `memory.embedding_api_url` / `memory.embedding_api_model`，密钥从 `SUJINN_MEMORY_EMBEDDING_API_KEY` 读）、`ollama`（`/api/embed`，`memory.ollama_url` / `memory.ollama_model`）和 `none`。查询侧默认加 §11 的指令，可用 `memory.query_instruction=off` 关闭；带指令的查询使用更低的 cosine 门槛。嵌入调用失败有 30 秒冷却并自动退回关键词，不阻塞任务。
+- RPC 与 MCP：新增 `memory.recall` `memory.write` `memory.lessons.add` `memory.list` `memory.forget` 和额外的 `memory.consolidate`，事件 `memory.changed`。Device、本机令牌和 Lead 的 Agent 令牌都能调用，副作用方法进幂等缓存。MCP 新增 `memory_recall` / `memory_write` / `memory_lessons_add` / `memory_list` / `memory_forget`；CLI 新增 `sujinn memory list|recall|write|lesson|forget|consolidate`。
+- 整合：后台每 60 秒检查一次。待整合用户消息达到 `memory.consolidate_every_messages`（默认 30）跑 messages 模式（偏好、项目、语义，一次最多 20 条语义）；空闲 `memory.idle_consolidate_secs`（默认 3 小时）跑 idle 模式（历史条目、情景最多 10 条、隐含教训最多 10 条）；也可以手动调 `memory.consolidate`。整合是一次 `dsh --profile headless --permission-mode read-only --approval-policy never -`，提示词从 stdin 传，只接受 JSON（允许围栏）。失败或 JSON 解析失败会把错误和失败时间记进 `memory_meta`，游标不前进，30 分钟内不重试（`memory.consolidation_retry_secs` 可调）；成功后才推进游标。`SUJINN_DSH_BIN` 可指定 dsh 路径。
+- 与 §11.2 的差别 / 尚未实现：`local` 嵌入没有实现（没有 `embed-local` 特性和 llama-cpp-2，也没有 GGUF 下载和空闲卸载），默认 provider 目前总是退回关键词并打一次警告；`api` 的密钥走环境变量，M6 的 secrets 存储还没做；worker 没有记忆写入工具（来源门控只做到“worker 不写偏好/教训”，Lead 验收 worker 后写 `project.*` / 情景并标 `source=bot:<id>` 的工具还没做）；教训超过 50 条时只在注入和预算里截断，没有合并工具；整合触发靠 60 秒轮询而不是每条用户消息后立即检查；`memory.consolidate` 是设计 §5 方法表之外新增的维护方法。
+
 ## 12. 设置、审批与安全
 
 ### 12.1 设置项
@@ -729,7 +741,7 @@ sujinn/
 | M2 ✅ | `sujinn-mcp`；单子任务闭环（建 Bot、派发、验收）；子任务 DAG 与单写者调度已先行实现 | Lead 能派一个子任务并验收 |
 | M3 ✅ | 团队规划校验、任务 DAG、调度、单写者、暂停恢复取消、失败重试、崩溃恢复；任务卡 | 多 Bot 团队完成任务 |
 | M4 ✅ | 项目登记、worktree 隔离、diff、合并审批（merge / keep / discard）、冲突暂停、分支清理 | 任务在隔离分支上完成并可合并 |
-| M5 | 六层记忆、嵌入检索、整合、注入 | 跨会话记住偏好、教训、项目事实 |
+| M5 ✅ | 六层记忆、嵌入检索、整合、注入 | 跨会话记住偏好、教训、项目事实 |
 | M6 | 设置、审批、权限策略、预算、审计；systemd 与 Docker；文档 | 可交付的 v1 |
 
 M1 之前需要你在 DSH 的 Models 页配好 DeepSeek API key。

@@ -10,6 +10,7 @@ pub mod error;
 pub mod events;
 pub mod idem;
 pub mod lock;
+pub mod memory;
 pub mod messages;
 pub mod settings;
 pub mod workspace;

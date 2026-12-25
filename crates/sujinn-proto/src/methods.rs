@@ -584,3 +584,208 @@ pub struct SubtaskResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<Task>,
 }
+
+// ── M5：六层记忆 ──────────────────────────────────────────────────────
+
+pub const MEMORY_RECALL: &str = "memory.recall";
+pub const MEMORY_WRITE: &str = "memory.write";
+pub const MEMORY_LESSONS_ADD: &str = "memory.lessons.add";
+pub const MEMORY_LIST: &str = "memory.list";
+pub const MEMORY_FORGET: &str = "memory.forget";
+pub const MEMORY_CONSOLIDATE: &str = "memory.consolidate";
+/// 某层记忆被写入、替换或遗忘。
+pub const KIND_MEMORY_CHANGED: &str = "memory.changed";
+
+/// 一条语义事实（`pref.*`、`project.*`、`user.*`、`lesson.*`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticRecord {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub confidence: f64,
+    /// `user_explicit` 或 `consolidation`。
+    pub source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+/// 一条教训：语义表里的 `lesson.*` 行，置信度固定为 1.0。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LessonRecord {
+    pub key: String,
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative: Option<String>,
+    /// `tool`、`preference` 或 `knowledge`。
+    pub category: String,
+    pub source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+/// 一条情景记忆：过去对话里的一个片段。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpisodicRecord {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub importance: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosine: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecallParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecallResult {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
+    #[serde(default)]
+    pub semantic: Vec<SemanticRecord>,
+    #[serde(default)]
+    pub lessons: Vec<LessonRecord>,
+    #[serde(default)]
+    pub episodic: Vec<EpisodicRecord>,
+    /// 供 Agent 注入的完整文本块（已按各层上限截断）。
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryWriteParams {
+    /// 以 `pref.`、`project.`、`user.` 开头的键；`lesson.*` 用 `memory.lessons.add`。
+    pub key: String,
+    pub value: serde_json::Value,
+    /// 0–1；用户明示可以省略（按 1.0 处理）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryWriteResult {
+    pub key: String,
+    /// `created`、`updated`、`unchanged` 或 `rejected`。
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<SemanticRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryLessonsAddParams {
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative: Option<String>,
+    /// `tool`、`preference` 或 `knowledge`；默认 `knowledge`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryLessonResult {
+    pub lesson: LessonRecord,
+    /// `created`、`updated`、`unchanged` 或 `rejected`。
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryListParams {
+    /// `all`（默认）、`semantic`、`lessons`、`episodic`、`preferences`、`projects`、`history`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub semantic_count: i64,
+    pub lesson_count: i64,
+    pub episodic_count: i64,
+    pub history_days: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_consolidated_at: Option<i64>,
+    pub pending_user_messages: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryListResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
+    #[serde(default)]
+    pub semantic: Vec<SemanticRecord>,
+    #[serde(default)]
+    pub lessons: Vec<LessonRecord>,
+    #[serde(default)]
+    pub episodic: Vec<EpisodicRecord>,
+    pub stats: MemoryStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryForgetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 按文字查找并遗忘：语义键/值、教训规则或情景文本包含这段文字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryForgetResult {
+    /// 被遗忘的条目标识（语义/教训用 key，情景用 id）。
+    #[serde(default)]
+    pub forgotten: Vec<String>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryConsolidateParams {
+    /// `auto`（默认）、`messages` 或 `idle`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryConsolidateResult {
+    pub mode: String,
+    pub ran: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub semantic_written: usize,
+    #[serde(default)]
+    pub episodic_written: usize,
+    #[serde(default)]
+    pub lessons_written: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_entry: Option<String>,
+}
