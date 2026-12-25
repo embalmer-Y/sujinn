@@ -1,0 +1,22 @@
+[package]
+name = "sujinn-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "sujinn 的领域与存储层：路径、数据库、事件日志、消息"
+
+[dependencies]
+sujinn-proto = { workspace = true }
+fs2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

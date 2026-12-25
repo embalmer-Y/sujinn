@@ -1,0 +1,447 @@
+use std::io::Write;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use sujinn_proto::methods::*;
+use sujinn_proto::pairing;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use sujinn_client::config;
+use sujinn_client::{Client, Inbound};
+
+#[derive(Parser)]
+#[command(name = "sujinn", version, about = "sujinn 客户端")]
+struct Cli {
+    /// 服务端地址：unix:///path 或 ws://host:port/rpc
+    #[arg(long, global = true)]
+    server: Option<String>,
+    /// 设备令牌或运行时令牌
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// 输出原始 JSON
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 查看服务端状态
+    Status,
+    /// 订阅并打印事件，每行一条 JSON
+    Watch {
+        /// 只看这些事件种类，逗号分隔
+        #[arg(long)]
+        kinds: Option<String>,
+        /// 从这条事件序号之后开始补发
+        #[arg(long)]
+        since: Option<i64>,
+    },
+    /// 发送一条消息
+    Send { text: String },
+    /// 查看聊天记录
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// 查看和管理任务
+    Tasks {
+        #[command(subcommand)]
+        action: TasksAction,
+    },
+    /// 交互式聊天，输入 /exit 退出
+    Chat,
+    /// 用配对链接换取设备令牌并保存
+    Pair {
+        /// 配对链接（sujinn://pair?...）或浏览器链接（.../#pair=...）
+        link: String,
+        /// 设备标签
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// 列出已配对设备（仅本机）
+    Devices,
+    /// 撤销设备
+    Revoke { device_id: String },
+}
+
+#[derive(Subcommand)]
+enum TasksAction {
+    /// 列出最近的任务
+    List,
+    /// 查看一个任务和它的子任务
+    Get { task_id: String },
+    /// 暂停任务：停止派发，运行中的 worker 会被取消
+    Pause { task_id: String },
+    /// 恢复暂停的任务（或被中断的子任务）；被中断的子任务会自动重试一次
+    Resume { task_id: String },
+    /// 取消任务
+    Cancel { task_id: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let server = cli.server.as_deref();
+    let token = cli.token.as_deref();
+    match cli.command {
+        Command::Pair { link, label } => pair(&link, label).await,
+        Command::Watch { kinds, since } => {
+            let mut client = Client::connect(server, token).await?;
+            watch(&mut client, kinds, since).await
+        }
+        Command::Status => {
+            let mut client = Client::connect(server, token).await?;
+            status(&mut client, cli.json).await
+        }
+        Command::Send { text } => {
+            let mut client = Client::connect(server, token).await?;
+            send(&mut client, &text, cli.json).await
+        }
+        Command::History { limit } => {
+            let mut client = Client::connect(server, token).await?;
+            history(&mut client, limit, cli.json).await
+        }
+        Command::Tasks { action } => {
+            let mut client = Client::connect(server, token).await?;
+            tasks(&mut client, action, cli.json).await
+        }
+        Command::Chat => {
+            let mut client = Client::connect(server, token).await?;
+            chat(&mut client).await
+        }
+        Command::Devices => {
+            let mut client = Client::connect(server, token).await?;
+            devices(&mut client, cli.json).await
+        }
+        Command::Revoke { device_id } => {
+            let mut client = Client::connect(server, token).await?;
+            client
+                .request(AUTH_REVOKE_DEVICE, json!({ "device_id": device_id }))
+                .await?;
+            println!("已撤销 {device_id}");
+            Ok(())
+        }
+    }
+}
+
+async fn status(client: &mut Client, raw: bool) -> Result<()> {
+    let value = client.request(STATUS_GET, Value::Null).await?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    let status: StatusGetResult = serde_json::from_value(value)?;
+    let server = client.hello_ok();
+    println!(
+        "server: {} {}  protocol {}  up {}s",
+        server.server.name, server.server.version, status.protocol, status.uptime_secs
+    );
+    println!("identity: {}", server.principal);
+    println!("home: {}", status.home);
+    println!("lead: {}", status.lead);
+    for backend in &status.backends {
+        if backend.available {
+            match &backend.version {
+                Some(version) => println!("backend: {} {version}", backend.id),
+                None => println!("backend: {}", backend.id),
+            }
+        } else {
+            println!(
+                "backend: {} unavailable ({})",
+                backend.id,
+                backend.reason.as_deref().unwrap_or("no reason")
+            );
+        }
+    }
+    println!(
+        "messages: {}  last event: {}",
+        status.messages, status.last_event_id
+    );
+    Ok(())
+}
+
+async fn watch(client: &mut Client, kinds: Option<String>, mut since: Option<i64>) -> Result<()> {
+    let kinds = kinds.map(|list| {
+        list.split(',')
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    loop {
+        let params = EventsSubscribeParams {
+            since,
+            kinds: kinds.clone(),
+        };
+        let subscription: EventsSubscribeResult = match client
+            .request(EVENTS_SUBSCRIBE, serde_json::to_value(params)?)
+            .await
+        {
+            Ok(value) => serde_json::from_value(value)?,
+            // 游标比日志新或缺口太大：按服务端给的末尾重新订阅。
+            Err(error) if error.code() == Some("resync_required") => {
+                since = error
+                    .data()
+                    .and_then(|data| data.get("last_event_id"))
+                    .and_then(Value::as_i64);
+                eprintln!("resync required; restarting from {since:?}");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        eprintln!("subscribed: {}", subscription.subscription_id);
+        loop {
+            match client.next().await {
+                Some(Inbound::Event(event)) => println!("{}", serde_json::to_string(&event)?),
+                Some(Inbound::Resync(resync)) => {
+                    eprintln!("resync: {} (from {})", resync.reason, resync.from);
+                    since = Some(resync.from);
+                    break;
+                }
+                None => {
+                    eprintln!("connection closed");
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn send(client: &mut Client, text: &str, raw: bool) -> Result<()> {
+    if raw {
+        let idem = uuid::Uuid::new_v4().to_string();
+        let value = client
+            .request_with(CHAT_SEND, json!({ "text": text }), Some(idem))
+            .await?;
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    match send_and_wait(client, text).await? {
+        Some(reply) => println!("{reply}"),
+        None => println!("（主 Bot 这一轮没有回复）"),
+    }
+    Ok(())
+}
+
+/// 发一条消息并等主 Bot 这一轮结束。返回主 Bot 的回复文本。
+///
+/// 先订阅再发送，保证不漏事件。一轮可能出错：出错时返回 `Err`，错误信息来自主 Bot 后端。
+async fn send_and_wait(client: &mut Client, text: &str) -> Result<Option<String>> {
+    let subscription: EventsSubscribeResult = serde_json::from_value(
+        client
+            .request(
+                EVENTS_SUBSCRIBE,
+                json!({ "kinds": [KIND_LEAD_TURN_END, KIND_CHAT_LEAD_MESSAGE] }),
+            )
+            .await?,
+    )?;
+    let idem = uuid::Uuid::new_v4().to_string();
+    client
+        .request_with(CHAT_SEND, json!({ "text": text }), Some(idem))
+        .await?;
+
+    let mut reply = None;
+    let outcome = loop {
+        match tokio::time::timeout(Duration::from_secs(600), client.next()).await {
+            Ok(Some(Inbound::Event(event))) if event.k == KIND_CHAT_LEAD_MESSAGE => {
+                if let Some(message) = event.d.get("message")
+                    && let Ok(message) =
+                        serde_json::from_value::<sujinn_proto::methods::Message>(message.clone())
+                {
+                    reply = Some(message.content);
+                }
+            }
+            Ok(Some(Inbound::Event(event))) if event.k == KIND_LEAD_TURN_END => {
+                break event;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => bail!("connection closed while waiting for the lead to reply"),
+            Err(_) => bail!("the lead did not finish within 10 minutes"),
+        }
+    };
+    let _ = client
+        .request(
+            EVENTS_UNSUBSCRIBE,
+            json!({ "subscription_id": subscription.subscription_id }),
+        )
+        .await;
+    if outcome.d.get("ok").and_then(Value::as_bool) == Some(false) {
+        let error = outcome
+            .d
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        bail!("the lead failed: {error}");
+    }
+    Ok(reply)
+}
+
+async fn history(client: &mut Client, limit: u32, raw: bool) -> Result<()> {
+    let value = client
+        .request(CHAT_HISTORY, json!({ "limit": limit }))
+        .await?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    let result: ChatHistoryResult = serde_json::from_value(value)?;
+    for message in result.messages {
+        println!("[{}] {}", message.role, message.content);
+    }
+    Ok(())
+}
+
+async fn chat(client: &mut Client) -> Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        print!("> ");
+        std::io::stdout().flush().ok();
+        let Some(line) = lines.next_line().await? else {
+            break;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/exit" || line == "/quit" {
+            break;
+        }
+        match send_and_wait(client, line).await {
+            Ok(Some(reply)) => println!("{reply}"),
+            Ok(None) => println!("（主 Bot 这一轮没有回复）"),
+            Err(error) => println!("错误：{error}"),
+        }
+    }
+    Ok(())
+}
+
+async fn tasks(client: &mut Client, action: TasksAction, raw: bool) -> Result<()> {
+    let (method, params) = match action {
+        TasksAction::List => (TASKS_LIST, Value::Null),
+        TasksAction::Get { task_id } => (TASKS_GET, json!({ "task_id": task_id })),
+        TasksAction::Pause { task_id } => (TASKS_PAUSE, json!({ "task_id": task_id })),
+        TasksAction::Resume { task_id } => (TASKS_RESUME, json!({ "task_id": task_id })),
+        TasksAction::Cancel { task_id } => (TASKS_CANCEL, json!({ "task_id": task_id })),
+    };
+    let value = client.request(method, params).await?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    if method == TASKS_LIST {
+        let result: TaskListResult = serde_json::from_value(value)?;
+        for task in result.tasks {
+            println!(
+                "{}  {:<9}  {:<8}  {}",
+                task.id,
+                task.status,
+                task.complexity.as_deref().unwrap_or("-"),
+                task.title
+            );
+        }
+        return Ok(());
+    }
+    let detail: TaskDetail = serde_json::from_value(value)?;
+    print_task(&detail);
+    Ok(())
+}
+
+fn print_task(detail: &TaskDetail) {
+    println!(
+        "{}  {}  {}",
+        detail.task.id, detail.task.status, detail.task.title
+    );
+    println!("cwd: {}", detail.task.cwd);
+    if let Some(spec) = &detail.task.spec {
+        println!("spec:\n{spec}");
+    }
+    for subtask in &detail.subtasks {
+        println!(
+            "  [{}] {}  {}  {}  bot={}",
+            subtask.idx, subtask.id, subtask.status, subtask.kind, subtask.bot_id
+        );
+        println!("      {}：{}", subtask.title, subtask.description);
+        if let Some(note) = &subtask.note {
+            println!("      备注：{note}");
+        }
+        if let Some(error) = &subtask.last_error {
+            println!("      最近错误：{error}");
+        }
+        if let Some(result) = &subtask.result {
+            let short: String = result.chars().take(300).collect();
+            println!("      结果：{short}");
+        }
+    }
+}
+
+async fn pair(link: &str, label: Option<String>) -> Result<()> {
+    let target = pairing::parse_pairing_url(link)
+        .or_else(|| pairing::parse_web_url(link))
+        .ok_or_else(|| anyhow!("not a pairing link: {link}"))?;
+    // 客户端自己生成设备令牌；服务端只存它的哈希。
+    let device_token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+
+    let device_id = {
+        // 先用票据登录并换票。
+        let mut client = Client::connect(Some(&target.endpoint), Some(&target.ticket)).await?;
+        if client.hello_ok().principal != "ticket" {
+            bail!("the link is not a pairing ticket");
+        }
+        let value = client
+            .request(
+                PAIRING_EXCHANGE_TICKET,
+                json!({
+                    "ticket": target.ticket,
+                    "device_token": device_token,
+                    "label": label,
+                }),
+            )
+            .await?;
+        let exchanged: PairingExchangeTicketResult = serde_json::from_value(value)?;
+        exchanged.device_id
+    };
+
+    // 再用设备令牌登录。这一次登录让票据作废。
+    let mut client = Client::connect(Some(&target.endpoint), Some(&device_token)).await?;
+    let whoami: AuthWhoamiResult =
+        serde_json::from_value(client.request(AUTH_WHOAMI, Value::Null).await?)?;
+    if whoami.principal != "device" {
+        bail!("the server did not accept the device token");
+    }
+    config::upsert(&target.endpoint, &device_token, label)?;
+    println!("已配对：设备 {device_id} → {}", target.endpoint);
+    Ok(())
+}
+
+async fn devices(client: &mut Client, raw: bool) -> Result<()> {
+    let value = client.request(AUTH_LIST_DEVICES, Value::Null).await?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    let result: AuthListDevicesResult = serde_json::from_value(value)?;
+    for device in result.devices {
+        let state = if device.revoked_at.is_some() {
+            "revoked"
+        } else if device.last_seen_at.is_none() {
+            "pending"
+        } else {
+            "active"
+        };
+        println!(
+            "{}  {:<8}  {}",
+            device.id,
+            state,
+            device.label.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}

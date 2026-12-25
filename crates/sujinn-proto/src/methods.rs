@@ -1,0 +1,434 @@
+//! 方法名、参数、返回值和事件种类。
+//!
+//! 命名空间沿用 Orca 的风格：`status.get`、`chat.send`、`events.subscribe`。
+
+use serde::{Deserialize, Serialize};
+
+pub const STATUS_GET: &str = "status.get";
+pub const CHAT_SEND: &str = "chat.send";
+pub const CHAT_HISTORY: &str = "chat.history";
+pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+pub const EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
+pub const PAIRING_CREATE_OFFER: &str = "pairing.createOffer";
+pub const PAIRING_EXCHANGE_TICKET: &str = "pairing.exchangeTicket";
+pub const AUTH_WHOAMI: &str = "auth.whoami";
+pub const AUTH_LIST_DEVICES: &str = "auth.listDevices";
+pub const AUTH_REVOKE_DEVICE: &str = "auth.revokeDevice";
+
+pub const KIND_CHAT_USER_MESSAGE: &str = "chat.user_message";
+pub const KIND_CHAT_LEAD_MESSAGE: &str = "chat.lead_message";
+pub const KIND_NOTICE: &str = "notice";
+pub const KIND_AUTH_PAIRED: &str = "auth.paired";
+pub const KIND_AUTH_REVOKED: &str = "auth.revoked";
+/// 主 Bot 开始处理一条用户消息。
+pub const KIND_LEAD_TURN_START: &str = "lead.turn_start";
+/// 主 Bot 的一段文本（流式）。
+pub const KIND_LEAD_TEXT: &str = "lead.text";
+/// 主 Bot 的思考片段。
+pub const KIND_LEAD_THINKING: &str = "lead.thinking";
+pub const KIND_LEAD_TOOL_CALL: &str = "lead.tool_call";
+pub const KIND_LEAD_TOOL_RESULT: &str = "lead.tool_result";
+/// 一轮结束。`ok` 为 false 时 `error` 说明原因。
+pub const KIND_LEAD_TURN_END: &str = "lead.turn_end";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: i64,
+    pub ts: i64,
+    /// `user`、`lead` 或 `system`。
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackendStatus {
+    pub id: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusGetResult {
+    pub version: String,
+    pub protocol: u32,
+    pub home: String,
+    pub uptime_secs: u64,
+    /// 主 Bot 的状态。M0 是 `stub`，M1 接入 DSH 后换成会话信息。
+    pub lead: String,
+    pub backends: Vec<BackendStatus>,
+    pub last_event_id: i64,
+    pub messages: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatSendParams {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatSendResult {
+    pub message_id: i64,
+    /// M0 的 stub 直接返回回复；M1 起回复通过事件流推送，这里可能为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Message>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatHistoryParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatHistoryResult {
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsSubscribeParams {
+    /// 客户端已经收到的最后一条事件序号；服务端补发它之后的事件。省略则只收新事件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// 只订阅这些事件种类；省略则全部。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsSubscribeResult {
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsUnsubscribeParams {
+    pub subscription_id: String,
+}
+
+/// 一个设备。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairingCreateOfferParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// 票据有效期，秒。默认 600，限制在 60 到 3600。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairingCreateOfferResult {
+    pub offer_id: String,
+    pub ticket: String,
+    /// `sujinn://pair?endpoint=<ws-url>&ticket=<ticket>`，发给命令行或手机。
+    pub pairing_url: String,
+    /// 浏览器入口，配对信息在 URL fragment 里，不进日志。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairingExchangeTicketParams {
+    pub ticket: String,
+    /// 客户端自己生成的设备令牌，48 到 128 个小写十六进制字符。
+    pub device_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairingExchangeTicketResult {
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthWhoamiResult {
+    /// `local`、`device` 或 `ticket`。
+    pub principal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthListDevicesResult {
+    pub devices: Vec<DeviceRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthRevokeDeviceParams {
+    pub device_id: String,
+}
+
+// ── M2：Bot、任务与子任务 ──────────────────────────────────────────────
+
+pub const BOTS_LIST: &str = "bots.list";
+pub const BOTS_CREATE: &str = "bots.create";
+pub const BOTS_UPDATE: &str = "bots.update";
+pub const BOTS_ARCHIVE: &str = "bots.archive";
+pub const TASKS_CREATE: &str = "tasks.create";
+pub const TASKS_GET: &str = "tasks.get";
+pub const TASKS_LIST: &str = "tasks.list";
+pub const TASKS_UPDATE_PLAN: &str = "tasks.updatePlan";
+pub const TASKS_PAUSE: &str = "tasks.pause";
+pub const TASKS_RESUME: &str = "tasks.resume";
+pub const TASKS_CANCEL: &str = "tasks.cancel";
+pub const SUBTASKS_GET: &str = "subtasks.get";
+pub const SUBTASKS_ACCEPT: &str = "subtasks.accept";
+pub const SUBTASKS_RETRY: &str = "subtasks.retry";
+pub const SUBTASKS_SEND: &str = "subtasks.send";
+
+pub const KIND_BOT_CREATED: &str = "bot.created";
+pub const KIND_BOT_UPDATED: &str = "bot.updated";
+pub const KIND_TASK_CREATED: &str = "task.created";
+pub const KIND_TASK_UPDATED: &str = "task.updated";
+pub const KIND_SUBTASK_UPDATED: &str = "subtask.updated";
+pub const KIND_WORKER_TEXT: &str = "worker.text";
+pub const KIND_WORKER_THINKING: &str = "worker.thinking";
+pub const KIND_WORKER_TOOL_CALL: &str = "worker.tool_call";
+pub const KIND_WORKER_TOOL_RESULT: &str = "worker.tool_result";
+pub const KIND_WORKER_STATUS: &str = "worker.status";
+/// 运行中的 worker 被暂停、取消或服务重启打断。
+pub const KIND_WORKER_INTERRUPTED: &str = "worker.interrupted";
+/// 子任务执行完（等主 Bot 验收）。
+pub const KIND_SUBTASK_FINISHED: &str = "subtask.finished";
+/// 子任务执行失败。
+pub const KIND_SUBTASK_FAILED: &str = "subtask.failed";
+/// 任务的全部子任务都验收通过。
+pub const KIND_TASK_ALL_DONE: &str = "task.all_done";
+
+/// 一个长期存在的 Bot。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bot {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 工作方式、边界、交付物格式。
+    pub prompt: String,
+    /// Agent CLI 适配器 id，例如 `dsh`。
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// `write` 或 `read-only`。
+    pub permission: String,
+    /// `active` 或 `archived`。
+    pub status: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotCreateParams {
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotUpdateParams {
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotArchiveParams {
+    pub bot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotListResult {
+    pub bots: Vec<Bot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotResult {
+    pub bot: Bot,
+}
+
+/// 一个任务：spec 加一组子任务。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<String>,
+    /// `active`、`paused`、`done`、`failed`、`cancelled` 等。
+    pub status: String,
+    /// 任务工作区（M4 之前就是项目目录）。
+    pub cwd: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Subtask {
+    pub id: String,
+    pub task_id: String,
+    /// 在任务里的顺序（从 0 开始）。
+    pub idx: i64,
+    pub title: String,
+    pub description: String,
+    pub acceptance: String,
+    pub bot_id: String,
+    /// `write` 或 `read`。
+    pub kind: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// `pending`、`ready`、`running`、`awaiting_review`、`done`、`failed`、`interrupted`、`cancelled`。
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    /// 主 Bot 给的返工意见，或者失败自动重试时附上的错误说明；派发时使用一次。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// 最近一次 attempt 的错误（失败、中断），用于任务卡和主 Bot 判断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtaskSpec {
+    pub title: String,
+    pub description: String,
+    pub acceptance: String,
+    pub bot_id: String,
+    /// `write` 或 `read`。省略时按 Bot 的权限推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 依赖的同任务子任务下标（必须小于自己的下标）。
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskCreateParams {
+    pub title: String,
+    pub goal: String,
+    /// 结构化的任务规格（Goal / Requirements / Acceptance criteria……）。
+    pub spec: String,
+    /// 任务工作区：一个已存在的绝对路径。
+    pub cwd: String,
+    /// 复杂度：`trivial`、`simple`、`moderate` 或 `complex`。系统按它校验团队和子任务规模；
+    /// 省略时（旧客户端）只按全局硬上限校验。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<String>,
+    pub subtasks: Vec<SubtaskSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskCreateResult {
+    pub task: Task,
+    pub subtasks: Vec<Subtask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskGetParams {
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskDetail {
+    pub task: Task,
+    pub subtasks: Vec<Subtask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskListResult {
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskIdParams {
+    pub task_id: String,
+}
+
+/// 重规划：只改提供的部分；给了子任务就替换所有未完成的子任务（已完成的保留）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskUpdatePlanParams {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtasks: Option<Vec<SubtaskSpec>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtaskAcceptParams {
+    pub subtask_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtaskGetParams {
+    pub subtask_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtaskRetryParams {
+    pub subtask_id: String,
+    /// 返工意见：会附在这次重试的提示词里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtaskSendParams {
+    pub subtask_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtaskResult {
+    pub subtask: Subtask,
+}
