@@ -76,6 +76,9 @@ pub fn authorize(principal: &Principal, method: &str) -> Result<(), RpcError> {
                 | BOTS_CREATE
                 | BOTS_UPDATE
                 | BOTS_ARCHIVE
+                | PROJECTS_LIST
+                | PROJECTS_ADD
+                | PROJECTS_CONFIGURE
                 | TASKS_LIST
                 | TASKS_GET
                 | TASKS_CREATE
@@ -83,6 +86,8 @@ pub fn authorize(principal: &Principal, method: &str) -> Result<(), RpcError> {
                 | TASKS_PAUSE
                 | TASKS_RESUME
                 | TASKS_CANCEL
+                | TASKS_DIFF
+                | TASKS_MERGE
                 | SUBTASKS_GET
                 | SUBTASKS_ACCEPT
                 | SUBTASKS_RETRY
@@ -157,11 +162,15 @@ fn idempotent_method(method: &str) -> bool {
             | BOTS_CREATE
             | BOTS_UPDATE
             | BOTS_ARCHIVE
+            | PROJECTS_ADD
+            | PROJECTS_CONFIGURE
             | TASKS_CREATE
             | TASKS_UPDATE_PLAN
             | TASKS_PAUSE
             | TASKS_RESUME
             | TASKS_CANCEL
+            | TASKS_DIFF
+            | TASKS_MERGE
             | SUBTASKS_ACCEPT
             | SUBTASKS_RETRY
             | SUBTASKS_SEND
@@ -190,6 +199,9 @@ async fn execute(
         BOTS_CREATE => state.orchestrator.bots_create(params),
         BOTS_UPDATE => state.orchestrator.bots_update(params),
         BOTS_ARCHIVE => state.orchestrator.bots_archive(params),
+        PROJECTS_LIST => state.orchestrator.projects_list(),
+        PROJECTS_ADD => state.orchestrator.projects_add(params),
+        PROJECTS_CONFIGURE => state.orchestrator.projects_configure(params),
         TASKS_CREATE => state.orchestrator.tasks_create(params),
         TASKS_GET => state.orchestrator.tasks_get(params),
         TASKS_LIST => state.orchestrator.tasks_list(),
@@ -197,6 +209,8 @@ async fn execute(
         TASKS_PAUSE => state.orchestrator.tasks_pause(params),
         TASKS_RESUME => state.orchestrator.tasks_resume(params),
         TASKS_CANCEL => state.orchestrator.tasks_cancel(params),
+        TASKS_DIFF => state.orchestrator.tasks_diff(params),
+        TASKS_MERGE => state.orchestrator.tasks_merge(params),
         SUBTASKS_GET => state.orchestrator.subtasks_get(params),
         SUBTASKS_ACCEPT => state.orchestrator.subtasks_accept(params),
         SUBTASKS_RETRY => state.orchestrator.subtasks_retry(params),
@@ -560,6 +574,10 @@ mod tests {
         // 主 Bot 的 MCP 令牌只能编排，不能配对、聊天或读设备。
         assert!(authorize(&agent, TASKS_CREATE).is_ok());
         assert!(authorize(&agent, TASKS_PAUSE).is_ok());
+        assert!(authorize(&agent, TASKS_DIFF).is_ok());
+        assert!(authorize(&agent, TASKS_MERGE).is_ok());
+        assert!(authorize(&agent, PROJECTS_ADD).is_ok());
+        assert!(authorize(&agent, PROJECTS_CONFIGURE).is_ok());
         assert!(authorize(&agent, SUBTASKS_ACCEPT).is_ok());
         assert!(authorize(&agent, STATUS_GET).is_ok());
         for method in [

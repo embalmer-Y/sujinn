@@ -220,6 +220,11 @@ impl AgentAdapter for StubAdapter {
             .unwrap_or(0);
         let fail_always = env_flag("SUJINN_STUB_FAIL");
         let fail_if_new = env_flag("SUJINN_STUB_FAIL_IF_NEW");
+        let write_file = std::env::var("SUJINN_STUB_WRITE_FILE")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let write_content = std::env::var("SUJINN_STUB_WRITE_CONTENT")
+            .unwrap_or_else(|_| "written by the sujinn stub\n".to_string());
         let new_session = req.session_id.is_none();
         let session_id = req
             .session_id
@@ -270,6 +275,36 @@ impl AgentAdapter for StubAdapter {
                     error: Some("stub failure (test mode)".into()),
                 });
                 return;
+            }
+            if let Some(relative) = &write_file {
+                let relative = std::path::Path::new(relative);
+                if relative.is_absolute()
+                    || relative
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    let _ = done_tx.send(WorkerResult {
+                        session_id,
+                        final_text: String::new(),
+                        error: Some("stub write path must stay inside the work directory".into()),
+                    });
+                    return;
+                }
+                let destination = req.cwd.join(relative);
+                let written = (|| -> std::io::Result<()> {
+                    if let Some(parent) = destination.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&destination, &write_content)
+                })();
+                if let Err(error) = written {
+                    let _ = done_tx.send(WorkerResult {
+                        session_id,
+                        final_text: String::new(),
+                        error: Some(format!("stub cannot write file: {error}")),
+                    });
+                    return;
+                }
             }
             let _ = tx.send(WorkerEvent::Text { text: text.clone() }).await;
             let _ = tx.send(WorkerEvent::Final { text: text.clone() }).await;

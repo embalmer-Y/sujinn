@@ -52,6 +52,11 @@ enum Command {
         #[command(subcommand)]
         action: TasksAction,
     },
+    /// 查看和配置项目（git 仓库或普通文件夹）
+    Projects {
+        #[command(subcommand)]
+        action: ProjectsAction,
+    },
     /// 交互式聊天，输入 /exit 退出
     Chat,
     /// 用配对链接换取设备令牌并保存
@@ -80,6 +85,42 @@ enum TasksAction {
     Resume { task_id: String },
     /// 取消任务
     Cancel { task_id: String },
+    /// 查看隔离分支相对 base 的改动
+    Diff { task_id: String },
+    /// 处理任务分支：--action merge、keep 或 discard
+    Merge {
+        task_id: String,
+        #[arg(long)]
+        action: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectsAction {
+    /// 列出已登记的项目
+    List,
+    /// 登记一个项目
+    Add {
+        path: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 配置项目（base_ref、shared_dirs、copy_files）
+    Configure {
+        project_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        base_ref: Option<String>,
+        #[arg(long = "shared-dir")]
+        shared_dirs: Vec<String>,
+        #[arg(long = "copy-file")]
+        copy_files: Vec<String>,
+        #[arg(long)]
+        clear_shared_dirs: bool,
+        #[arg(long)]
+        clear_copy_files: bool,
+    },
 }
 
 #[tokio::main]
@@ -108,6 +149,10 @@ async fn main() -> Result<()> {
         Command::Tasks { action } => {
             let mut client = Client::connect(server, token).await?;
             tasks(&mut client, action, cli.json).await
+        }
+        Command::Projects { action } => {
+            let mut client = Client::connect(server, token).await?;
+            projects(&mut client, action, cli.json).await
         }
         Command::Chat => {
             let mut client = Client::connect(server, token).await?;
@@ -326,6 +371,10 @@ async fn tasks(client: &mut Client, action: TasksAction, raw: bool) -> Result<()
         TasksAction::Pause { task_id } => (TASKS_PAUSE, json!({ "task_id": task_id })),
         TasksAction::Resume { task_id } => (TASKS_RESUME, json!({ "task_id": task_id })),
         TasksAction::Cancel { task_id } => (TASKS_CANCEL, json!({ "task_id": task_id })),
+        TasksAction::Diff { task_id } => (TASKS_DIFF, json!({ "task_id": task_id })),
+        TasksAction::Merge { task_id, action } => {
+            (TASKS_MERGE, json!({ "task_id": task_id, "action": action }))
+        }
     };
     let value = client.request(method, params).await?;
     if raw {
@@ -345,9 +394,145 @@ async fn tasks(client: &mut Client, action: TasksAction, raw: bool) -> Result<()
         }
         return Ok(());
     }
+    if method == TASKS_DIFF {
+        let diff: TaskDiffResult = serde_json::from_value(value)?;
+        print_diff(&diff);
+        return Ok(());
+    }
+    if method == TASKS_MERGE {
+        let merged: TaskMergeResult = serde_json::from_value(value)?;
+        if let Some(message) = &merged.message {
+            println!("{message}");
+        }
+        print_task(&TaskDetail {
+            task: merged.task,
+            subtasks: merged.subtasks,
+        });
+        return Ok(());
+    }
     let detail: TaskDetail = serde_json::from_value(value)?;
     print_task(&detail);
     Ok(())
+}
+
+async fn projects(client: &mut Client, action: ProjectsAction, raw: bool) -> Result<()> {
+    let value = match action {
+        ProjectsAction::List => client.request(PROJECTS_LIST, Value::Null).await?,
+        ProjectsAction::Add { path, name } => {
+            let mut params = json!({ "path": path });
+            if let Some(name) = name {
+                params["name"] = Value::String(name);
+            }
+            client.request(PROJECTS_ADD, params).await?
+        }
+        ProjectsAction::Configure {
+            project_id,
+            name,
+            base_ref,
+            shared_dirs,
+            copy_files,
+            clear_shared_dirs,
+            clear_copy_files,
+        } => {
+            if clear_shared_dirs && !shared_dirs.is_empty() {
+                bail!("use either --shared-dir or --clear-shared-dirs");
+            }
+            if clear_copy_files && !copy_files.is_empty() {
+                bail!("use either --copy-file or --clear-copy-files");
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("project_id".into(), Value::String(project_id));
+            if let Some(name) = name {
+                params.insert("name".into(), Value::String(name));
+            }
+            if let Some(base_ref) = base_ref {
+                params.insert("base_ref".into(), Value::String(base_ref));
+            }
+            if clear_shared_dirs || !shared_dirs.is_empty() {
+                params.insert("shared_dirs".into(), json!(shared_dirs));
+            }
+            if clear_copy_files || !copy_files.is_empty() {
+                params.insert("copy_files".into(), json!(copy_files));
+            }
+            client
+                .request(PROJECTS_CONFIGURE, Value::Object(params))
+                .await?
+        }
+    };
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    if value.get("projects").is_some() {
+        let listed: ProjectListResult = serde_json::from_value(value)?;
+        for project in listed.projects {
+            println!(
+                "{}  {:<6}  {}  {}",
+                project.id, project.kind, project.name, project.path
+            );
+            if project.base_ref.is_some()
+                || !project.shared_dirs.is_empty()
+                || !project.copy_files.is_empty()
+            {
+                println!(
+                    "    base_ref={} shared_dirs={} copy_files={}",
+                    project.base_ref.as_deref().unwrap_or("-"),
+                    project.shared_dirs.join(","),
+                    project.copy_files.join(",")
+                );
+            }
+        }
+    } else {
+        let result: ProjectResult = serde_json::from_value(value)?;
+        println!(
+            "{}  {:<6}  {}  {}",
+            result.project.id, result.project.kind, result.project.name, result.project.path
+        );
+    }
+    Ok(())
+}
+
+fn print_diff(diff: &TaskDiffResult) {
+    println!("task: {}", diff.task_id);
+    if let Some(branch) = &diff.branch {
+        println!(
+            "branch: {}{}{}",
+            branch,
+            diff.base_ref
+                .as_deref()
+                .map(|base| format!("  base={base}"))
+                .unwrap_or_default(),
+            diff.head
+                .as_deref()
+                .map(|head| format!("  head={}", &head[..head.len().min(8)]))
+                .unwrap_or_default()
+        );
+    }
+    if !diff.diff_stat.is_empty() {
+        println!("{}", diff.diff_stat);
+    }
+    if !diff.commits.is_empty() {
+        println!("commits:");
+        for commit in &diff.commits {
+            println!(
+                "  {}  {}  {}",
+                &commit.hash[..commit.hash.len().min(8)],
+                commit.author,
+                commit.subject
+            );
+        }
+    }
+    if diff.files.is_empty() {
+        println!("no file changes");
+    } else {
+        for file in &diff.files {
+            if file.binary {
+                println!("  {}  binary", file.path);
+            } else {
+                println!("  {}  +{} -{}", file.path, file.additions, file.deletions);
+            }
+        }
+    }
 }
 
 fn print_task(detail: &TaskDetail) {
@@ -356,6 +541,27 @@ fn print_task(detail: &TaskDetail) {
         detail.task.id, detail.task.status, detail.task.title
     );
     println!("cwd: {}", detail.task.cwd);
+    if let Some(branch) = &detail.task.branch {
+        println!(
+            "branch: {}{}{}",
+            branch,
+            detail
+                .task
+                .base_branch
+                .as_deref()
+                .map(|base| format!("  base={base}"))
+                .unwrap_or_default(),
+            detail
+                .task
+                .worktree_path
+                .as_deref()
+                .map(|path| format!("  worktree={path}"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(error) = &detail.task.merge_error {
+        println!("merge error: {error}");
+    }
     if let Some(spec) = &detail.task.spec {
         println!("spec:\n{spec}");
     }

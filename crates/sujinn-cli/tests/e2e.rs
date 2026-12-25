@@ -311,6 +311,16 @@ async fn tasks_commands_list_show_pause_and_cancel() {
     assert!(list_out.contains("命令行任务"), "{list_out}");
     assert!(list_out.contains(&task.task.id), "{list_out}");
 
+    // 自动登记的项目也能从命令行看到。
+    let projects = sujinn(home, &config, &["projects", "list"]);
+    assert!(projects.status.success(), "{}", stderr(&projects));
+    let projects_out = stdout(&projects);
+    assert!(projects_out.contains("folder"), "{projects_out}");
+    assert!(
+        projects_out.contains(project.path().to_str().unwrap()),
+        "{projects_out}"
+    );
+
     let show = sujinn(home, &config, &["tasks", "get", &task.task.id]);
     assert!(show.status.success(), "{}", stderr(&show));
     let show_out = stdout(&show);

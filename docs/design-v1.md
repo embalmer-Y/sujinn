@@ -416,6 +416,8 @@ pending ─依赖满足─▶ ready ─调度─▶ running ─worker 结束─�
 
 任务状态：`draft`（待审批）→ `active` → `paused` / `awaiting_merge` / `done` / `failed` / `cancelled`。
 
+M4 实现里，普通文件夹任务的最后一个子任务验收通过后直接进入 `done`；git 任务的最后一个子任务验收通过后进入 `awaiting_merge`（合并或保留分支后 `done`，丢弃后 `cancelled`）。合并冲突时任务进入 `paused` 并记录 `merge_error`。
+
 ### 9.4 调度器
 
 单协程事件循环，每秒一次：
@@ -458,6 +460,17 @@ KiroCrew 的 Task Runner 同理：每个任务一个分支 `kirocrew/task/<id>` 
 - **合并**：全部子任务完成后进入 `awaiting_merge`。Lead 在聊天里给出改动摘要和 diff 统计，用户选择：合并到 base 分支（主检出必须干净）、保留分支、丢弃。冲突时报告并暂停。
 - **清理**：合并后删除 worktree，分支保留若干天（可配置）。
 - **v2**：并行写者用子 worktree（Orca 的 new-child），完成后由 Lead 逐个合并。
+
+**M4 实现说明**：
+
+- 项目：新增 `projects` 表与 `projects.list` / `projects.add` / `projects.configure`。`projects.add` 接受目录；在 git 仓库里规范为仓库根并记为 `git`，否则记为 `folder`。`tasks.create` 可以显式给 `project_id`；省略时，cwd 在 git 仓库内就按仓库根匹配/登记 git 项目，否则按最长的已登记文件夹路径匹配/登记 folder 项目。任务会记录 `project_id`、`branch`、`worktree_path`、`base_ref`、`base_commit`、`base_branch`、`merged_at`、`merge_error`、`branch_deleted_at`。
+- worktree：每个 git 任务在 `tasks.create` 时同步创建（当前不做后台创建和 fetch），分支是 `<workspace.branch_prefix><slug(title)>-<task_id 前 8 位>`，位置是 `<workspace.worktree_root>/<project-slug>/<task-slug>`，从项目 `base_ref` 解析出的 commit 切出；省略 `base_ref` 时用创建任务时主检出的当前分支 HEAD，并记录 `base_branch`。项目配置的 `base_ref` 必须能解析到 commit，而且不是本地分支时不能自动 merge。创建失败则不创建任务。普通文件夹不建 worktree，worker 仍在原目录执行。
+- worker 在 worktree 根目录运行（即使 `tasks.create` 的 cwd 是仓库子目录，提示词会附带原始目录），read-only 和 write 都使用同一 worktree，单写者规则不变。每次派发都把最新 spec 写到 worktree 的 `.sujinn/spec.md`，同时写 `.sujinn/.gitignore`（`*`）让它不进入提交。`shared_dirs` 用符号链接共享、`copy_files` 复制；配置时必须满足 gitignore，创建 worktree 时会再检查。`vendor/` 这类目录模式不匹配软链本身，服务端会在仓库 `.git/info/exclude` 补一条不带斜杠的路径，保证软链也被忽略。
+- worker 不提交；服务端在最后一个子任务验收通过时自动提交 worktree（`git add -A` 排除 `.sujinn`，固定提交身份 `sujinn <sujinn@localhost>`，不运行仓库 hooks），任务进入 `awaiting_merge`。`tasks.diff` / `tasks.merge` 之前也会再确认 worktree 已提交；如果 worktree 被切到了别的分支会报错。
+- `tasks.diff` 返回相对 base 的 diff 统计、文件增删行数和提交列表（不返回完整 patch）。`tasks.merge` 的 action：`merge` 要求主检出干净且正检出 `base_branch`，`git merge --no-ff` 成功后删除 worktree、设置 `merged_at`、保留分支；`keep` 提交后删除 worktree、保留分支，任务 `done` 且不设置 `merged_at`；`discard` 删除 worktree 和分支，任务 `cancelled`。合并冲突时执行 `git merge --abort` 保持主检出干净，任务标 `paused` 并写入 `merge_error`，返回错误码 `merge_conflict`。合并或保留后 worktree 已删除，不能再 `subtask_retry` 或 `tasks.updatePlan` 加工作，必须新建任务。
+- 清理：合并后的分支在 `workspace.cleanup_days`（默认 7 天）到期后，由启动时和每 6 小时一次的后台清理删除，并记录 `branch_deleted_at`；`keep` 的分支不自动删除。取消任务不会自动删除 worktree，可用 `tasks.merge(action=discard)` 清理。
+- `subtask_accept` 的返回值新增可选 `task` 字段，Lead 能直接看到是否进入 `awaiting_merge`；`projects.*`、`tasks.diff`、`tasks.merge` 对 Device/CLI 和 Lead 的受限 Agent 令牌都开放，并带幂等缓存。
+- 与 M4 设计的差别/尚未实现：worktree 同步创建、未 fetch、无 sparse checkout / Orca setup hooks；任务是单仓库，不支持多仓库 TaskFolder；没有并行写者（v2）；项目根按仓库根规范化；合并决定没有审批闸门，只由 Lead 在用户明确选择后调用 `tasks.merge`；服务端 git 操作在 RPC 线程里同步执行（单用户够用）。
 
 ## 11. 记忆系统
 
@@ -715,7 +728,7 @@ sujinn/
 | M1 ✅ | 配对与认证；DSH ACP 适配器；Lead 会话；聊天页 | 浏览器里和 Lead 对话 |
 | M2 ✅ | `sujinn-mcp`；单子任务闭环（建 Bot、派发、验收）；子任务 DAG 与单写者调度已先行实现 | Lead 能派一个子任务并验收 |
 | M3 ✅ | 团队规划校验、任务 DAG、调度、单写者、暂停恢复取消、失败重试、崩溃恢复；任务卡 | 多 Bot 团队完成任务 |
-| M4 | worktree 隔离、diff、合并审批 | 任务在隔离分支上完成并可合并 |
+| M4 ✅ | 项目登记、worktree 隔离、diff、合并审批（merge / keep / discard）、冲突暂停、分支清理 | 任务在隔离分支上完成并可合并 |
 | M5 | 六层记忆、嵌入检索、整合、注入 | 跨会话记住偏好、教训、项目事实 |
 | M6 | 设置、审批、权限策略、预算、审计；systemd 与 Docker；文档 | 可交付的 v1 |
 

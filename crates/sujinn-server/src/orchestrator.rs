@@ -1,8 +1,8 @@
 //! 任务编排：Bot 注册表、任务与子任务、调度器，以及单个子任务的执行闭环。
 //!
-//! M3 的范围：按复杂度校验团队规模；依赖、单写者和并发上限调度；暂停/恢复/取消；
-//! 失败自动重试（上限可配）与耗尽后唤醒主 Bot；崩溃恢复；任务的暂停与恢复。
-//! 审批闸门、预算和 worktree 隔离在后面的里程碑。
+//! M4 的范围：在 M3 的调度、重试和暂停/恢复之上，给 git 仓库项目的每个任务建隔离 worktree
+//! 和分支；任务完成后自动提交、可查看 diff，并由用户选择合并、保留分支或丢弃。
+//! 审批闸门、预算和并行写者的子 worktree 在后面的里程碑。
 //!
 //! 关于唤醒：主 Bot 后端是 `stub` 时没有编排工具，也就不需要唤醒它。
 
@@ -13,7 +13,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use sujinn_adapters::{Adapters, Permission, WorkerEvent, WorkerRequest};
-use sujinn_core::{CoreError, Db, EventLog, Paths, now_ms};
+use sujinn_core::{CoreError, Db, EventLog, Paths, now_ms, workspace};
 use sujinn_proto::RpcError;
 use sujinn_proto::methods::*;
 use tokio_util::sync::CancellationToken;
@@ -22,7 +22,9 @@ use crate::lead::Lead;
 use crate::rpc::{internal, parse, to_value};
 
 const BOT_COLUMNS: &str = "id, name, role, description, prompt, backend, model, reasoning_effort, permission, status, created_at, last_used_at";
-const TASK_COLUMNS: &str = "id, title, goal, spec, complexity, status, cwd, created_at, updated_at";
+const TASK_COLUMNS: &str = "id, title, goal, spec, complexity, status, cwd, project_id, branch, worktree_path, base_ref, base_commit, base_branch, merged_at, merge_error, branch_deleted_at, created_at, updated_at";
+const PROJECT_COLUMNS: &str =
+    "id, name, path, kind, repo_root, base_ref, shared_dirs, copy_files, created_at, updated_at";
 const SUBTASK_COLUMNS: &str = "id, task_id, idx, title, description, acceptance, bot_id, kind, depends_on, status, result, note, last_error, created_at, updated_at";
 /// 调度器检查的间隔。
 const TICK: Duration = Duration::from_millis(150);
@@ -32,6 +34,9 @@ const DEFAULT_MAX_PARALLEL: usize = 3;
 const DEFAULT_MAX_ATTEMPTS: usize = 2;
 const DEFAULT_MAX_BOTS: usize = 5;
 const DEFAULT_MAX_SUBTASKS: usize = 12;
+/// 合并后的分支保留几天再删。
+const DEFAULT_CLEANUP_DAYS: usize = 7;
+const DEFAULT_BRANCH_PREFIX: &str = "sujinn/";
 /// 触发 worker 取消后等它收尾的时间。DSH 适配器在 10 秒后关掉进程组。
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
 /// 唤醒主 Bot 时附带的输出长度上限。
@@ -73,6 +78,30 @@ fn complexity_rules(complexity: &str) -> Option<ComplexityRules> {
         },
         _ => return None,
     })
+}
+
+fn short_id(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+fn directory_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("project")
+        .chars()
+        .take(128)
+        .collect()
+}
+
+fn repo_path(project: &Project) -> std::path::PathBuf {
+    std::path::PathBuf::from(project.repo_root.as_deref().unwrap_or(&project.path))
+}
+
+fn task_work_dir(task: &Task) -> String {
+    task.worktree_path
+        .clone()
+        .unwrap_or_else(|| task.cwd.clone())
 }
 
 fn invalid(message: impl Into<String>) -> RpcError {
@@ -118,8 +147,34 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         complexity: row.get(4)?,
         status: row.get(5)?,
         cwd: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        project_id: row.get(7)?,
+        branch: row.get(8)?,
+        worktree_path: row.get(9)?,
+        base_ref: row.get(10)?,
+        base_commit: row.get(11)?,
+        base_branch: row.get(12)?,
+        merged_at: row.get(13)?,
+        merge_error: row.get(14)?,
+        branch_deleted_at: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+    })
+}
+
+fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+    let shared: String = row.get(6)?;
+    let copies: String = row.get(7)?;
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+        kind: row.get(3)?,
+        repo_root: row.get(4)?,
+        base_ref: row.get(5)?,
+        shared_dirs: serde_json::from_str(&shared).unwrap_or_default(),
+        copy_files: serde_json::from_str(&copies).unwrap_or_default(),
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -162,6 +217,47 @@ fn fetch_task(conn: &Connection, id: &str) -> sujinn_core::Result<Option<Task>> 
             task_from_row,
         )
         .optional()?)
+}
+
+fn fetch_project(conn: &Connection, id: &str) -> sujinn_core::Result<Option<Project>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
+            params![id],
+            project_from_row,
+        )
+        .optional()?)
+}
+
+fn fetch_project_by_path(conn: &Connection, path: &str) -> sujinn_core::Result<Option<Project>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE path = ?1"),
+            params![path],
+            project_from_row,
+        )
+        .optional()?)
+}
+
+fn list_projects(conn: &Connection) -> sujinn_core::Result<Vec<Project>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PROJECT_COLUMNS} FROM projects ORDER BY created_at ASC"
+    ))?;
+    let rows = stmt.query_map([], project_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// 已登记项目中包含 `path` 的那个（最长路径优先）。
+fn project_for_path(conn: &Connection, path: &str) -> sujinn_core::Result<Option<Project>> {
+    let path = std::path::Path::new(path);
+    Ok(list_projects(conn)?
+        .into_iter()
+        .filter(|project| path.starts_with(std::path::Path::new(&project.path)))
+        .max_by_key(|project| std::path::Path::new(&project.path).components().count()))
 }
 
 fn fetch_subtask(conn: &Connection, id: &str) -> sujinn_core::Result<Option<Subtask>> {
@@ -306,6 +402,36 @@ fn validate_plan(
     Ok(kinds)
 }
 
+fn normalize_project_paths(
+    repo: Option<&std::path::Path>,
+    values: &[String],
+    field: &str,
+) -> sujinn_core::Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        let rel = workspace::normalize_relative_path(value)?;
+        let Some(repo) = repo else {
+            return Err(CoreError::Invalid(format!(
+                "{field} is only supported for git projects"
+            )));
+        };
+        let check = if field == "shared_dirs" {
+            format!("{rel}/")
+        } else {
+            rel.clone()
+        };
+        if !workspace::is_ignored(repo, &check)? {
+            return Err(CoreError::Invalid(format!(
+                "{field} path `{rel}` must be ignored by git"
+            )));
+        }
+        if !out.contains(&rel) {
+            out.push(rel);
+        }
+    }
+    Ok(out)
+}
+
 /// 服务端里的编排器。
 pub struct Orchestrator {
     paths: Paths,
@@ -320,6 +446,14 @@ pub struct Orchestrator {
 struct RunEntry {
     task_id: String,
     cancel: CancellationToken,
+}
+
+struct GitTaskSetup {
+    branch: String,
+    worktree: std::path::PathBuf,
+    base_ref: Option<String>,
+    base_commit: String,
+    base_branch: Option<String>,
 }
 
 /// 离开作用域时把自己从运行表里删掉。
@@ -380,6 +514,17 @@ impl Orchestrator {
         if let Err(error) = orchestrator.recover_interrupted() {
             tracing::error!("cannot recover interrupted subtasks: {error}");
         }
+        orchestrator.cleanup_merged_branches();
+        let sweeper = orchestrator.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                sweeper.cleanup_merged_branches();
+            }
+        });
         let scheduler = orchestrator.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(TICK);
@@ -552,7 +697,464 @@ impl Orchestrator {
         to_value(BotResult { bot })
     }
 
+    // ── RPC：项目 ───────────────────────────────────────────────────
+
+    pub fn projects_list(&self) -> Result<Value, RpcError> {
+        let projects = self.db.with(list_projects).map_err(core_err)?;
+        to_value(ProjectListResult { projects })
+    }
+
+    pub fn projects_add(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ProjectAddParams = parse(params)?;
+        let raw = params.path.trim();
+        if raw.is_empty() {
+            return Err(invalid("path is empty"));
+        }
+        let canonical = std::path::PathBuf::from(raw)
+            .canonicalize()
+            .map_err(|error| invalid(format!("path does not exist: {error}")))?;
+        if !canonical.is_dir() {
+            return Err(invalid("path must be an existing directory"));
+        }
+        let (kind, project_path, repo_root) =
+            match workspace::git_toplevel(&canonical).map_err(core_err)? {
+                Some(root) => ("git", root.clone(), Some(root)),
+                None => ("folder", canonical, None),
+            };
+        let repo_root = repo_root.map(|root| root.display().to_string());
+        let path_text = project_path.display().to_string();
+        let supplied_name = params
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        if supplied_name
+            .as_deref()
+            .is_some_and(|name| name.chars().count() > 128)
+        {
+            return Err(invalid("name is too long (max 128 characters)"));
+        }
+        let default_name = project_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("project")
+            .to_string();
+        let now = now_ms();
+        let project = self
+            .db
+            .with(|conn| {
+                if let Some(existing) = fetch_project_by_path(conn, &path_text)? {
+                    let name = supplied_name
+                        .clone()
+                        .unwrap_or_else(|| existing.name.clone());
+                    // 以前按普通文件夹登记的目录后来变成了 git 仓库：顺手升级。
+                    if existing.name != name
+                        || existing.kind != kind
+                        || existing.repo_root != repo_root
+                    {
+                        conn.execute(
+                            "UPDATE projects SET name = ?1, kind = ?2, repo_root = ?3, updated_at = ?4 WHERE id = ?5",
+                            params![
+                                name,
+                                kind,
+                                repo_root,
+                                now,
+                                existing.id
+                            ],
+                        )?;
+                    }
+                    return fetch_project(conn, &existing.id)?
+                        .ok_or_else(|| CoreError::NotFound("project vanished".to_string()));
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                let name = supplied_name.clone().unwrap_or(default_name);
+                conn.execute(
+                    "INSERT INTO projects (id, name, path, kind, repo_root, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![
+                        id,
+                        name,
+                        path_text,
+                        kind,
+                        repo_root,
+                        now
+                    ],
+                )?;
+                fetch_project(conn, &id)?
+                    .ok_or_else(|| CoreError::NotFound("project vanished".to_string()))
+            })
+            .map_err(core_err)?;
+        to_value(ProjectResult { project })
+    }
+
+    pub fn projects_configure(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ProjectConfigureParams = parse(params)?;
+        if params.name.is_none()
+            && params.base_ref.is_none()
+            && params.shared_dirs.is_none()
+            && params.copy_files.is_none()
+        {
+            return Err(invalid(
+                "nothing to configure: give name, base_ref, shared_dirs or copy_files",
+            ));
+        }
+        let now = now_ms();
+        let project = self
+            .db
+            .with(|conn| {
+                let current = fetch_project(conn, &params.project_id)?.ok_or_else(|| {
+                    CoreError::NotFound(format!("no project {}", params.project_id))
+                })?;
+                let mut name = current.name.clone();
+                if let Some(value) = &params.name {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        return Err(CoreError::Invalid("name is empty".to_string()));
+                    }
+                    if trimmed.chars().count() > 128 {
+                        return Err(CoreError::Invalid(
+                            "name is too long (max 128 characters)".to_string(),
+                        ));
+                    }
+                    name = trimmed.to_string();
+                }
+                let repo = current
+                    .repo_root
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        (current.kind == "git")
+                            .then(|| std::path::PathBuf::from(&current.path))
+                    });
+                let mut base_ref = current.base_ref.clone();
+                if let Some(value) = &params.base_ref {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        base_ref = None;
+                    } else {
+                        let Some(repo) = &repo else {
+                            return Err(CoreError::Invalid(
+                                "base_ref is only supported for git projects".to_string(),
+                            ));
+                        };
+                        workspace::resolve_commit(repo, trimmed)?;
+                        base_ref = Some(trimmed.to_string());
+                    }
+                }
+                let mut shared_dirs = current.shared_dirs.clone();
+                if let Some(values) = &params.shared_dirs {
+                    shared_dirs = normalize_project_paths(repo.as_deref(), values, "shared_dirs")?;
+                }
+                let mut copy_files = current.copy_files.clone();
+                if let Some(values) = &params.copy_files {
+                    copy_files = normalize_project_paths(repo.as_deref(), values, "copy_files")?;
+                }
+                conn.execute(
+                    "UPDATE projects SET name = ?1, base_ref = ?2, shared_dirs = ?3, copy_files = ?4, updated_at = ?5 WHERE id = ?6",
+                    params![
+                        name,
+                        base_ref,
+                        serde_json::to_string(&shared_dirs)?,
+                        serde_json::to_string(&copy_files)?,
+                        now,
+                        current.id
+                    ],
+                )?;
+                fetch_project(conn, &current.id)?
+                    .ok_or_else(|| CoreError::NotFound("project vanished".to_string()))
+            })
+            .map_err(core_err)?;
+        to_value(ProjectResult { project })
+    }
+
     // ── RPC：任务与子任务 ───────────────────────────────────────────
+
+    fn worktree_root(&self) -> std::path::PathBuf {
+        let configured = sujinn_core::settings::get(&self.db, "workspace.worktree_root")
+            .ok()
+            .flatten();
+        match configured {
+            Some(value) if !value.trim().is_empty() => {
+                let path = std::path::PathBuf::from(value.trim());
+                if path.is_absolute() {
+                    path
+                } else {
+                    self.paths.home.join(path)
+                }
+            }
+            _ => self.paths.home.join("worktrees"),
+        }
+    }
+
+    fn branch_prefix(&self) -> String {
+        let configured = sujinn_core::settings::get(&self.db, "workspace.branch_prefix")
+            .ok()
+            .flatten();
+        let prefix = configured
+            .as_deref()
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or(DEFAULT_BRANCH_PREFIX);
+        if prefix.ends_with('/') {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/")
+        }
+    }
+
+    fn branch_name(&self, task_id: &str, title: &str) -> String {
+        format!(
+            "{}{}-{}",
+            self.branch_prefix(),
+            workspace::slugify(title, "task"),
+            short_id(task_id)
+        )
+    }
+
+    fn worktree_path_for(
+        &self,
+        project: &Project,
+        task_id: &str,
+        title: &str,
+    ) -> std::path::PathBuf {
+        let project_dir = format!(
+            "{}-{}",
+            workspace::slugify(&project.name, "project"),
+            short_id(&project.id)
+        );
+        let task_dir = format!(
+            "{}-{}",
+            workspace::slugify(title, "task"),
+            short_id(task_id)
+        );
+        self.worktree_root().join(project_dir).join(task_dir)
+    }
+
+    fn create_project_row(
+        &self,
+        path: &str,
+        name: &str,
+        kind: &str,
+        repo_root: Option<&str>,
+    ) -> Result<Project, RpcError> {
+        let now = now_ms();
+        let name: String = name.chars().take(128).collect();
+        self.db
+            .with(|conn| {
+                if let Some(existing) = fetch_project_by_path(conn, path)? {
+                    return Ok(existing);
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT OR IGNORE INTO projects (id, name, path, kind, repo_root, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![id, name, path, kind, repo_root, now],
+                )?;
+                fetch_project_by_path(conn, path)?
+                    .ok_or_else(|| CoreError::NotFound("project vanished".to_string()))
+            })
+            .map_err(core_err)
+    }
+
+    fn resolve_project(
+        &self,
+        cwd: &std::path::Path,
+        explicit: Option<&str>,
+    ) -> Result<Project, RpcError> {
+        if let Some(id) = explicit {
+            let project = self
+                .db
+                .with(|conn| fetch_project(conn, id))
+                .map_err(core_err)?
+                .ok_or_else(|| invalid(format!("unknown project {id}")))?;
+            if !cwd.starts_with(std::path::Path::new(&project.path)) {
+                return Err(invalid("cwd is not inside the selected project"));
+            }
+            return Ok(project);
+        }
+        if let Some(root) = workspace::git_toplevel(cwd).map_err(core_err)? {
+            let root_text = root.display().to_string();
+            if let Some(project) = self
+                .db
+                .with(|conn| fetch_project_by_path(conn, &root_text))
+                .map_err(core_err)?
+            {
+                if project.kind != "git" || project.repo_root.as_deref() != Some(root_text.as_str())
+                {
+                    let now = now_ms();
+                    self.db
+                        .with(|conn| {
+                            conn.execute(
+                                "UPDATE projects SET kind = 'git', repo_root = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![root_text, now, project.id],
+                            )?;
+                            Ok(())
+                        })
+                        .map_err(core_err)?;
+                    return self
+                        .db
+                        .with(|conn| fetch_project(conn, &project.id))
+                        .map_err(core_err)?
+                        .ok_or_else(|| invalid("project vanished"));
+                }
+                return Ok(project);
+            }
+            let name = directory_name(&root);
+            return self.create_project_row(&root_text, &name, "git", Some(&root_text));
+        }
+        let cwd_text = cwd.display().to_string();
+        if let Some(project) = self
+            .db
+            .with(|conn| project_for_path(conn, &cwd_text))
+            .map_err(core_err)?
+        {
+            return Ok(project);
+        }
+        let name = directory_name(cwd);
+        self.create_project_row(&cwd_text, &name, "folder", None)
+    }
+
+    fn prepare_git_task(
+        &self,
+        project: &Project,
+        task_id: &str,
+        title: &str,
+    ) -> Result<GitTaskSetup, RpcError> {
+        let repo = repo_path(project);
+        let configured_ref = project
+            .base_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty());
+        let (base_ref, base_commit, base_branch) = if let Some(reference) = configured_ref {
+            let commit = workspace::resolve_commit(&repo, reference).map_err(core_err)?;
+            let branch = workspace::local_branch(&repo, reference).map_err(core_err)?;
+            (Some(reference.to_string()), commit, branch)
+        } else {
+            let commit = workspace::resolve_commit(&repo, "HEAD").map_err(core_err)?;
+            let branch = workspace::current_branch(&repo).map_err(core_err)?;
+            (
+                branch.clone().or_else(|| Some("HEAD".to_string())),
+                commit,
+                branch,
+            )
+        };
+        let branch = self.branch_name(task_id, title);
+        let worktree = self.worktree_path_for(project, task_id, title);
+        workspace::add_worktree(
+            &repo,
+            &worktree,
+            &branch,
+            &base_commit,
+            &project.shared_dirs,
+            &project.copy_files,
+        )
+        .map_err(core_err)?;
+        Ok(GitTaskSetup {
+            branch,
+            worktree,
+            base_ref,
+            base_commit,
+            base_branch,
+        })
+    }
+
+    fn cleanup_git_setup(&self, project: &Project, setup: &GitTaskSetup) {
+        let repo = repo_path(project);
+        let _ = workspace::remove_worktree(&repo, &setup.worktree, true);
+        let _ = workspace::delete_branch(&repo, &setup.branch, true);
+    }
+
+    fn sync_spec_to_worktree(
+        &self,
+        worktree: &std::path::Path,
+        spec: &str,
+    ) -> sujinn_core::Result<()> {
+        let dir = worktree.join(".sujinn");
+        std::fs::create_dir_all(&dir)?;
+        let ignore = dir.join(".gitignore");
+        std::fs::write(&ignore, "*\n")?;
+        let path = dir.join("spec.md");
+        std::fs::write(&path, spec)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&ignore, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn ensure_task_committed(&self, task: &Task) -> Result<Option<String>, RpcError> {
+        let Some(worktree) = &task.worktree_path else {
+            return Ok(None);
+        };
+        if let Some(branch) = &task.branch {
+            let current =
+                workspace::current_branch(std::path::Path::new(worktree)).map_err(core_err)?;
+            if current.as_deref() != Some(branch.as_str()) {
+                return Err(invalid(format!(
+                    "the worktree is on {} but the task branch is `{branch}`",
+                    current.as_deref().unwrap_or("a detached HEAD")
+                )));
+            }
+        }
+        let message = format!("sujinn: {} ({})", task.title, task.id);
+        workspace::ensure_committed(std::path::Path::new(worktree), &message).map_err(core_err)
+    }
+
+    fn task_git_context(&self, task: &Task) -> Result<(Project, std::path::PathBuf), RpcError> {
+        let project_id = task
+            .project_id
+            .as_deref()
+            .ok_or_else(|| invalid("the task is not attached to a project"))?;
+        let project = self
+            .db
+            .with(|conn| fetch_project(conn, project_id))
+            .map_err(core_err)?
+            .ok_or_else(|| invalid("the task's project no longer exists"))?;
+        if project.kind != "git" {
+            return Err(invalid("the task's project is not a git repository"));
+        }
+        let repo = repo_path(&project);
+        Ok((project, repo))
+    }
+
+    fn task_has_running_work(&self, task_id: &str) -> Result<bool, RpcError> {
+        if self.has_runs(task_id) {
+            return Ok(true);
+        }
+        self.db
+            .with(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT count(*) FROM subtasks WHERE task_id = ?1 AND status = 'running'",
+                    params![task_id],
+                    |row| row.get(0),
+                )?;
+                Ok(count > 0)
+            })
+            .map_err(core_err)
+    }
+
+    fn all_subtasks_done(&self, task_id: &str) -> Result<bool, RpcError> {
+        self.db
+            .with(|conn| {
+                let total: i64 = conn.query_row(
+                    "SELECT count(*) FROM subtasks WHERE task_id = ?1",
+                    params![task_id],
+                    |row| row.get(0),
+                )?;
+                let remaining: i64 = conn.query_row(
+                    "SELECT count(*) FROM subtasks WHERE task_id = ?1 AND status != 'done'",
+                    params![task_id],
+                    |row| row.get(0),
+                )?;
+                Ok(total > 0 && remaining == 0)
+            })
+            .map_err(core_err)
+    }
 
     pub fn tasks_create(&self, params: Value) -> Result<Value, RpcError> {
         let params: TaskCreateParams = parse(params)?;
@@ -583,6 +1185,9 @@ impl Orchestrator {
         if !cwd_path.is_absolute() || !cwd_path.is_dir() {
             return Err(invalid("cwd must be an existing absolute directory"));
         }
+        let cwd_path = cwd_path
+            .canonicalize()
+            .map_err(|error| invalid(format!("cannot resolve cwd: {error}")))?;
         let cwd = cwd_path.display().to_string();
         if params.subtasks.is_empty() {
             return Err(invalid("at least one subtask is required"));
@@ -591,6 +1196,20 @@ impl Orchestrator {
             self.setting_usize("limits.max_bots_per_task", DEFAULT_MAX_BOTS, 1, 16);
         let max_subtasks_setting =
             self.setting_usize("limits.max_subtasks_per_task", DEFAULT_MAX_SUBTASKS, 1, 50);
+        // 先校验计划，再登记项目和创建 worktree，避免坏请求留下多余的仓库状态。
+        self.db
+            .with(|conn| {
+                validate_plan(
+                    conn,
+                    complexity.as_deref(),
+                    &params.subtasks,
+                    &[],
+                    max_bots_setting,
+                    max_subtasks_setting,
+                )
+            })
+            .map_err(core_err)?;
+        let project = self.resolve_project(&cwd_path, params.project_id.as_deref())?;
 
         let task_id = uuid::Uuid::new_v4().to_string();
         let now = now_ms();
@@ -599,6 +1218,27 @@ impl Orchestrator {
             .collect();
         let spec = params.spec.clone();
         let subtasks_spec = params.subtasks.clone();
+        let git_setup = if project.kind == "git" {
+            Some(self.prepare_git_task(&project, &task_id, &title)?)
+        } else {
+            None
+        };
+        if let Some(setup) = &git_setup
+            && let Err(error) = self.sync_spec_to_worktree(&setup.worktree, &spec)
+        {
+            self.cleanup_git_setup(&project, setup);
+            return Err(core_err(error));
+        }
+        let project_id = project.id.clone();
+        let git_branch = git_setup.as_ref().map(|setup| setup.branch.clone());
+        let git_worktree = git_setup
+            .as_ref()
+            .map(|setup| setup.worktree.display().to_string());
+        let git_base_ref = git_setup.as_ref().and_then(|setup| setup.base_ref.clone());
+        let git_base_commit = git_setup.as_ref().map(|setup| setup.base_commit.clone());
+        let git_base_branch = git_setup
+            .as_ref()
+            .and_then(|setup| setup.base_branch.clone());
         let result = self
             .events
             .transact(|tx| {
@@ -613,9 +1253,25 @@ impl Orchestrator {
                 // spec 落盘，供用户和之后的任务查看；校验通过后再写，避免留下失败请求的目录。
                 self.write_spec(&task_id, &spec)?;
                 tx.conn().execute(
-                    "INSERT INTO tasks (id, title, goal, spec, complexity, status, cwd, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?7)",
-                    params![task_id, title, goal, spec, complexity, cwd, now],
+                    "INSERT INTO tasks (id, title, goal, spec, complexity, status, cwd,
+                         project_id, branch, worktree_path, base_ref, base_commit, base_branch,
+                         created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                    params![
+                        task_id,
+                        title,
+                        goal,
+                        spec,
+                        complexity,
+                        cwd,
+                        project_id,
+                        git_branch,
+                        git_worktree,
+                        git_base_ref,
+                        git_base_commit,
+                        git_base_branch,
+                        now
+                    ],
                 )?;
                 for (idx, item) in subtasks_spec.iter().enumerate() {
                     let depends: Vec<String> = item
@@ -647,8 +1303,16 @@ impl Orchestrator {
                     tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": subtask }))?;
                 }
                 Ok(TaskCreateResult { task, subtasks })
-            })
-            .map_err(core_err)?;
+            });
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(setup) = &git_setup {
+                    self.cleanup_git_setup(&project, setup);
+                }
+                return Err(core_err(error));
+            }
+        };
         to_value(result)
     }
 
@@ -734,6 +1398,15 @@ impl Orchestrator {
                         "cancelled tasks cannot be replanned".to_string(),
                     ));
                 }
+                if params.subtasks.is_some()
+                    && task.branch.is_some()
+                    && task.worktree_path.is_none()
+                {
+                    return Err(CoreError::Invalid(
+                        "the task's worktree was removed; create a new task instead of replanning"
+                            .to_string(),
+                    ));
+                }
                 if params.subtasks.is_some() {
                     let running: i64 = tx.conn().query_row(
                         "SELECT count(*) FROM subtasks WHERE task_id = ?1 AND status = 'running'",
@@ -791,6 +1464,21 @@ impl Orchestrator {
                     )?;
                     if let Some(spec) = &params.spec {
                         self.write_spec(&task.id, spec.trim())?;
+                        if let Some(worktree) = &task.worktree_path
+                            && let Err(error) =
+                                self.sync_spec_to_worktree(std::path::Path::new(worktree), spec.trim())
+                        {
+                            tracing::warn!(
+                                "cannot update the spec in worktree {}: {error}",
+                                worktree
+                            );
+                        }
+                    }
+                    if params.subtasks.is_some() {
+                        tx.conn().execute(
+                            "UPDATE tasks SET merge_error = NULL WHERE id = ?1",
+                            params![task.id],
+                        )?;
                     }
                 }
                 if let Some(specs) = &params.subtasks {
@@ -1006,6 +1694,289 @@ impl Orchestrator {
         to_value(detail)
     }
 
+    pub fn tasks_diff(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TaskIdParams = parse(params)?;
+        let task = self
+            .db
+            .with(|conn| fetch_task(conn, &params.task_id))
+            .map_err(core_err)?
+            .ok_or_else(|| not_found(format!("no task {}", params.task_id)))?;
+        let (_, repo) = self.task_git_context(&task)?;
+        if self.task_has_running_work(&task.id)? {
+            return Err(invalid(
+                "workers are still running; wait for them to finish",
+            ));
+        }
+        let Some(branch) = task.branch.clone() else {
+            return Err(invalid("the task has no git branch"));
+        };
+        let Some(base_commit) = task.base_commit.clone() else {
+            return Err(invalid("the task has no base commit"));
+        };
+        if task.worktree_path.is_some() {
+            self.ensure_task_committed(&task)?;
+        }
+        if !workspace::branch_exists(&repo, &branch).map_err(core_err)? {
+            return Err(invalid(format!("branch `{branch}` no longer exists")));
+        }
+        let diff = workspace::branch_diff(&repo, &branch, &base_commit).map_err(core_err)?;
+        to_value(TaskDiffResult {
+            task_id: task.id,
+            branch: Some(branch),
+            base_ref: task.base_ref,
+            base_commit: Some(base_commit),
+            head: Some(diff.head),
+            worktree_path: task.worktree_path,
+            diff_stat: diff.diff_stat,
+            files: diff.files,
+            commits: diff.commits,
+        })
+    }
+
+    pub fn tasks_merge(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TaskMergeParams = parse(params)?;
+        let action = params.action.trim().to_string();
+        if !matches!(action.as_str(), "merge" | "keep" | "discard") {
+            return Err(invalid("action must be merge, keep or discard"));
+        }
+        let task = self
+            .db
+            .with(|conn| fetch_task(conn, &params.task_id))
+            .map_err(core_err)?
+            .ok_or_else(|| not_found(format!("no task {}", params.task_id)))?;
+        let (_, repo) = self.task_git_context(&task)?;
+        let Some(branch) = task.branch.clone() else {
+            return Err(invalid("the task has no git branch"));
+        };
+        if self.task_has_running_work(&task.id)? {
+            return Err(invalid(
+                "workers are still running; wait for them to finish",
+            ));
+        }
+        let Some(worktree) = task.worktree_path.clone() else {
+            return Err(invalid("the task has no worktree to merge or clean up"));
+        };
+        let worktree_path = std::path::PathBuf::from(&worktree);
+        let all_done = self.all_subtasks_done(&task.id)?;
+        let now = now_ms();
+
+        let (detail, merged, message) = if action == "discard" {
+            workspace::remove_worktree(&repo, &worktree_path, true).map_err(core_err)?;
+            workspace::delete_branch(&repo, &branch, true).map_err(core_err)?;
+            let detail = self
+                .events
+                .transact(|tx| {
+                    tx.conn().execute(
+                        "UPDATE tasks SET status = 'cancelled', merged_at = NULL, merge_error = NULL,
+                             worktree_path = NULL, branch_deleted_at = ?1, updated_at = ?1
+                         WHERE id = ?2",
+                        params![now, task.id],
+                    )?;
+                    let unfinished: Vec<Subtask> = list_subtasks(tx.conn(), &task.id)?
+                        .into_iter()
+                        .filter(|subtask| {
+                            matches!(
+                                subtask.status.as_str(),
+                                "pending"
+                                    | "ready"
+                                    | "running"
+                                    | "awaiting_review"
+                                    | "interrupted"
+                            )
+                        })
+                        .collect();
+                    for subtask in unfinished {
+                        tx.conn().execute(
+                            "UPDATE subtasks SET status = 'cancelled', last_error = COALESCE(last_error, ?1), updated_at = ?2 WHERE id = ?3",
+                            params![CANCEL_ERROR, now, subtask.id],
+                        )?;
+                        let updated = fetch_subtask(tx.conn(), &subtask.id)?
+                            .expect("the subtask still exists");
+                        tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": updated }))?;
+                    }
+                    let task = fetch_task(tx.conn(), &task.id)?.expect("task exists");
+                    tx.append(KIND_TASK_UPDATED, json!({ "task": task }))?;
+                    fetch_detail(tx.conn(), &task.id)?
+                        .ok_or_else(|| CoreError::NotFound("task vanished".to_string()))
+                })
+                .map_err(core_err)?;
+            (
+                detail,
+                false,
+                format!("worktree and branch `{branch}` removed"),
+            )
+        } else {
+            if task.status == "cancelled" {
+                return Err(invalid("the task is cancelled"));
+            }
+            if !all_done {
+                return Err(invalid(
+                    "all subtasks must be accepted before merging or keeping the branch",
+                ));
+            }
+            self.ensure_task_committed(&task)?;
+            if action == "merge" {
+                let Some(base_branch) = task.base_branch.clone() else {
+                    return Err(invalid(
+                        "the task was not created from a local base branch; merge manually or choose keep",
+                    ));
+                };
+                let merge_message = format!("Merge task {} ({})", task.title, task.id);
+                let outcome = workspace::merge_branch(&repo, &branch, &base_branch, &merge_message)
+                    .map_err(core_err)?;
+                let (conflict, already) = match outcome {
+                    workspace::MergeOutcome::Conflict { message } => (Some(message), false),
+                    workspace::MergeOutcome::AlreadyMerged => (None, true),
+                    workspace::MergeOutcome::Merged => (None, false),
+                };
+                if let Some(message) = conflict {
+                    self.events
+                        .transact(|tx| {
+                            tx.conn().execute(
+                                "UPDATE tasks SET status = 'paused', merge_error = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![message, now, task.id],
+                            )?;
+                            let task = fetch_task(tx.conn(), &task.id)?.expect("task exists");
+                            tx.append(KIND_TASK_UPDATED, json!({ "task": task }))?;
+                            Ok(())
+                        })
+                        .map_err(core_err)?;
+                    return Err(RpcError::new(
+                        "merge_conflict",
+                        format!("{message}; the task was paused"),
+                    ));
+                }
+                workspace::remove_worktree(&repo, &worktree_path, true).map_err(core_err)?;
+                let detail = self
+                    .events
+                    .transact(|tx| {
+                        tx.conn().execute(
+                            "UPDATE tasks SET status = 'done', merged_at = ?1, merge_error = NULL,
+                                 worktree_path = NULL, updated_at = ?1
+                             WHERE id = ?2",
+                            params![now, task.id],
+                        )?;
+                        let task = fetch_task(tx.conn(), &task.id)?.expect("task exists");
+                        tx.append(KIND_TASK_UPDATED, json!({ "task": task }))?;
+                        fetch_detail(tx.conn(), &task.id)?
+                            .ok_or_else(|| CoreError::NotFound("task vanished".to_string()))
+                    })
+                    .map_err(core_err)?;
+                let message = if already {
+                    format!("base branch `{base_branch}` already contains `{branch}`")
+                } else {
+                    format!("merged `{branch}` into `{base_branch}`")
+                };
+                (detail, true, message)
+            } else {
+                workspace::remove_worktree(&repo, &worktree_path, true).map_err(core_err)?;
+                let detail = self
+                    .events
+                    .transact(|tx| {
+                        tx.conn().execute(
+                            "UPDATE tasks SET status = 'done', merged_at = NULL, merge_error = NULL,
+                                 worktree_path = NULL, updated_at = ?1
+                             WHERE id = ?2",
+                            params![now, task.id],
+                        )?;
+                        let task = fetch_task(tx.conn(), &task.id)?.expect("task exists");
+                        tx.append(KIND_TASK_UPDATED, json!({ "task": task }))?;
+                        fetch_detail(tx.conn(), &task.id)?
+                            .ok_or_else(|| CoreError::NotFound("task vanished".to_string()))
+                    })
+                    .map_err(core_err)?;
+                (
+                    detail,
+                    false,
+                    format!("worktree removed; branch `{branch}` kept"),
+                )
+            }
+        };
+
+        let TaskDetail { mut task, subtasks } = detail;
+        task.spec = Some(self.latest_spec(&task));
+        to_value(TaskMergeResult {
+            task,
+            subtasks,
+            action,
+            branch: Some(branch),
+            merged,
+            message: Some(message),
+        })
+    }
+
+    /// 删掉合并完成、已经超过 `workspace.cleanup_days` 的任务分支；worktree 早已删除。
+    fn cleanup_merged_branches(&self) {
+        let days = self.setting_usize("workspace.cleanup_days", DEFAULT_CLEANUP_DAYS, 0, 3650);
+        let cutoff = now_ms() - days as i64 * 24 * 60 * 60 * 1000;
+        let candidates = match self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, branch FROM tasks
+                 WHERE merged_at IS NOT NULL AND merged_at <= ?1
+                   AND branch IS NOT NULL AND branch_deleted_at IS NULL
+                   AND worktree_path IS NULL
+                 LIMIT 100",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        }) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!("cannot list merged task branches for cleanup: {error}");
+                return;
+            }
+        };
+        let now = now_ms();
+        for (task_id, branch) in candidates {
+            let task = match self.db.with(|conn| fetch_task(conn, &task_id)) {
+                Ok(Some(task)) => task,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!("cannot load task {task_id} for branch cleanup: {error}");
+                    continue;
+                }
+            };
+            let Some(project_id) = task.project_id.as_deref() else {
+                continue;
+            };
+            let project = match self.db.with(|conn| fetch_project(conn, project_id)) {
+                Ok(Some(project)) => project,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!("cannot load project {project_id} for branch cleanup: {error}");
+                    continue;
+                }
+            };
+            if project.kind != "git" {
+                continue;
+            }
+            let repo = repo_path(&project);
+            match workspace::delete_branch(&repo, &branch, true) {
+                Ok(()) => {
+                    let _ = self.db.with(|conn| {
+                        conn.execute(
+                            "UPDATE tasks SET branch_deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                            params![now, task_id],
+                        )?;
+                        Ok(())
+                    });
+                    if let Ok(Some(updated)) = self.db.with(|conn| fetch_task(conn, &task_id)) {
+                        self.emit_task(&updated);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    "cannot remove merged branch {branch} for task {task_id}: {error}"
+                ),
+            }
+        }
+    }
+
     pub fn subtasks_get(&self, params: Value) -> Result<Value, RpcError> {
         let params: SubtaskGetParams = parse(params)?;
         let subtask = self
@@ -1015,13 +1986,16 @@ impl Orchestrator {
                     .ok_or_else(|| CoreError::NotFound(format!("no subtask {}", params.subtask_id)))
             })
             .map_err(core_err)?;
-        to_value(SubtaskResult { subtask })
+        to_value(SubtaskResult {
+            subtask,
+            task: None,
+        })
     }
 
     pub fn subtasks_accept(&self, params: Value) -> Result<Value, RpcError> {
         let params: SubtaskAcceptParams = parse(params)?;
         let now = now_ms();
-        let updated = self
+        let (updated, entered_awaiting_merge) = self
             .events
             .transact(|tx| {
                 let sub = fetch_subtask(tx.conn(), &params.subtask_id)?.ok_or_else(|| {
@@ -1029,7 +2003,7 @@ impl Orchestrator {
                 })?;
                 if sub.status == "done" {
                     // 幂等：重复验收同一次结果不算错。
-                    return Ok(sub);
+                    return Ok((sub, false));
                 }
                 if sub.status != "awaiting_review" {
                     return Err(CoreError::Invalid(format!(
@@ -1050,20 +2024,55 @@ impl Orchestrator {
                     |row| row.get(0),
                 )?;
                 if remaining == 0 {
+                    let current = fetch_task(tx.conn(), &sub.task_id)?.expect("task exists");
+                    let target = if current.worktree_path.is_some() {
+                        "awaiting_merge"
+                    } else {
+                        "done"
+                    };
                     tx.conn().execute(
-                        "UPDATE tasks SET status = 'done', updated_at = ?1 WHERE id = ?2 AND status IN ('active', 'paused')",
-                        params![now, sub.task_id],
+                        "UPDATE tasks SET status = ?1, merge_error = NULL, updated_at = ?2 WHERE id = ?3 AND status IN ('active', 'paused')",
+                        params![target, now, sub.task_id],
                     )?;
                     let task = fetch_task(tx.conn(), &sub.task_id)?.expect("task exists");
-                    if task.status == "done" {
+                    let changed = task.status == target;
+                    if changed {
                         tx.append(KIND_TASK_UPDATED, json!({ "task": task.clone() }))?;
                         tx.append(KIND_TASK_ALL_DONE, json!({ "task": task }))?;
                     }
+                    return Ok((updated, changed && target == "awaiting_merge"));
                 }
-                Ok(updated)
+                Ok((updated, false))
             })
             .map_err(core_err)?;
-        to_value(SubtaskResult { subtask: updated })
+        let mut task = self
+            .db
+            .with(|conn| fetch_task(conn, &updated.task_id))
+            .map_err(core_err)?;
+        if entered_awaiting_merge
+            && let Some(current) = task.clone()
+            && let Err(error) = self.ensure_task_committed(&current)
+        {
+            let message = format!("cannot commit the worktree: {}", error.message);
+            let _ = self.db.with(|conn| {
+                conn.execute(
+                    "UPDATE tasks SET merge_error = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![message, now_ms(), current.id],
+                )?;
+                Ok(())
+            });
+            task = self
+                .db
+                .with(|conn| fetch_task(conn, &current.id))
+                .map_err(core_err)?;
+            if let Some(current) = &task {
+                self.emit_task(current);
+            }
+        }
+        to_value(SubtaskResult {
+            subtask: updated,
+            task,
+        })
     }
 
     /// 退回重做（`subtasks.retry`）或补充要求（`subtasks.send`）。
@@ -1080,6 +2089,12 @@ impl Orchestrator {
                 if task.status == "cancelled" {
                     return Err(CoreError::Invalid(
                         "the task is cancelled; its subtasks cannot be retried".to_string(),
+                    ));
+                }
+                if task.branch.is_some() && task.worktree_path.is_none() {
+                    return Err(CoreError::Invalid(
+                        "the task's worktree was removed; create a new task instead of retrying"
+                            .to_string(),
                     ));
                 }
                 if sub.status == "running" {
@@ -1109,23 +2124,30 @@ impl Orchestrator {
                      WHERE id = ?3",
                     params![note, now, subtask_id],
                 )?;
-                // 任务已完成或失败后又要求返工：重新打开任务。暂停中的任务保持暂停。
+                // 任务已完成、失败或等待合并后又要求返工：重新打开任务。暂停中的任务保持暂停。
                 let task_id = sub.task_id.clone();
+                tx.conn().execute(
+                    "UPDATE tasks SET merge_error = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, task_id],
+                )?;
                 let reopened = tx.conn().execute(
-                    "UPDATE tasks SET status = 'active', updated_at = ?1 WHERE id = ?2 AND status IN ('done', 'failed')",
+                    "UPDATE tasks SET status = 'active', updated_at = ?1 WHERE id = ?2 AND status IN ('done', 'failed', 'awaiting_merge')",
                     params![now, task_id],
                 )?;
                 let reopened = reopened > 0;
                 let updated = fetch_subtask(tx.conn(), subtask_id)?.expect("just updated");
                 tx.append(KIND_SUBTASK_UPDATED, json!({ "subtask": updated }))?;
-                if reopened {
+                if reopened || task.merge_error.is_some() {
                     let task = fetch_task(tx.conn(), &task_id)?.expect("task exists");
                     tx.append(KIND_TASK_UPDATED, json!({ "task": task }))?;
                 }
                 Ok(updated)
             })
             .map_err(core_err)?;
-        to_value(SubtaskResult { subtask: updated })
+        to_value(SubtaskResult {
+            subtask: updated,
+            task: None,
+        })
     }
 
     pub fn subtasks_retry(&self, params: Value) -> Result<Value, RpcError> {
@@ -1542,6 +2564,14 @@ impl Orchestrator {
         };
         // 派发时读磁盘上的 spec：用户可能刚手改过。
         task.spec = Some(self.latest_spec(&task));
+        if let Some(worktree) = &task.worktree_path
+            && let Err(error) = self.sync_spec_to_worktree(
+                std::path::Path::new(worktree),
+                task.spec.as_deref().unwrap_or(""),
+            )
+        {
+            tracing::warn!("cannot sync the spec into worktree {worktree}: {error}");
+        }
         // 暂停/取消和调度可能在同一瞬间发生：还没开始就把这次运行收掉。
         if cancel.is_cancelled() || task.status != "active" {
             let (target, error) = if task.status == "cancelled" {
@@ -1594,11 +2624,12 @@ impl Orchestrator {
             return;
         };
 
+        let work_dir = task_work_dir(&task);
         let request = WorkerRequest {
             bot_id: bot.id.clone(),
             subtask_id: subtask.id.clone(),
-            cwd: std::path::PathBuf::from(&task.cwd),
-            prompt: worker_prompt(&task, &subtask, note.as_deref()),
+            cwd: std::path::PathBuf::from(&work_dir),
+            prompt: worker_prompt(&task, &subtask, note.as_deref(), &work_dir),
             system_prompt: worker_system_prompt(&bot),
             session_id: prior_session,
             permission: if bot.permission == "write" {
@@ -2087,7 +3118,7 @@ impl Orchestrator {
             return;
         }
         let summary: String = output.chars().take(WAKE_OUTPUT_CHARS).collect();
-        let diff = self.git_diff_stat(&task.cwd).await;
+        let diff = self.git_diff_stat(task).await;
         let mut prompt = format!(
             "[系统事件] 子任务「{}」（{}）已由 Bot「{}」完成。\n任务：{}\n结果摘要：\n{}\n验收标准：{}",
             subtask.title, subtask.id, bot.name, task.title, summary, subtask.acceptance
@@ -2101,21 +3132,19 @@ impl Orchestrator {
         self.lead.notify(prompt);
     }
 
-    /// 唤醒提示词里带一份 `git diff --stat`，让主 Bot 判断改了什么。拿不到就省略。
-    async fn git_diff_stat(&self, cwd: &str) -> String {
-        let cwd = cwd.to_string();
+    /// 唤醒提示词里带一份 `git diff --stat`（git 任务在 worktree 里、相对 base），
+    /// 让主 Bot 判断改了什么。拿不到就省略。
+    async fn git_diff_stat(&self, task: &Task) -> String {
+        let work_dir = task_work_dir(task);
+        let base = task
+            .worktree_path
+            .as_ref()
+            .and_then(|_| task.base_commit.clone());
         let output = tokio::task::spawn_blocking(move || {
-            std::process::Command::new("git")
-                .args(["-C", &cwd, "diff", "--stat"])
-                .output()
+            workspace::worktree_diff_stat(std::path::Path::new(&work_dir), base.as_deref())
         });
         match tokio::time::timeout(Duration::from_secs(3), output).await {
-            Ok(Ok(Ok(output))) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout)
-                    .chars()
-                    .take(1000)
-                    .collect()
-            }
+            Ok(Ok(text)) => text,
             _ => String::new(),
         }
     }
@@ -2128,7 +3157,7 @@ fn worker_system_prompt(bot: &Bot) -> String {
     )
 }
 
-fn worker_prompt(task: &Task, subtask: &Subtask, note: Option<&str>) -> String {
+fn worker_prompt(task: &Task, subtask: &Subtask, note: Option<&str>, work_dir: &str) -> String {
     let mut prompt = format!(
         "[任务] {}\n目标：{}\n\n[任务规格]\n{}\n\n[子任务] {}\n{}\n\n验收标准：{}\n\n[工作区] {}\n你是{}。完成时用不超过 300 字说明：做了什么、验证结果、遗留问题。",
         task.title,
@@ -2137,13 +3166,27 @@ fn worker_prompt(task: &Task, subtask: &Subtask, note: Option<&str>) -> String {
         subtask.title,
         subtask.description,
         subtask.acceptance,
-        task.cwd,
+        work_dir,
         if subtask.kind == "write" {
             "可写"
         } else {
             "只读"
         }
     );
+    if work_dir != task.cwd {
+        prompt.push_str(&format!(
+            "\n\n[原始任务目录] {}\n任务在隔离 worktree 中执行，原始目录里的相对路径对应到 worktree 的同一位置。",
+            task.cwd
+        ));
+    }
+    if let Some(branch) = &task.branch {
+        prompt.push_str(&format!("\n[隔离分支] {branch}"));
+    }
+    if task.worktree_path.is_some() {
+        prompt.push_str(
+            "\n[说明] 你在隔离的 git worktree 中工作；提交由服务端完成，不要执行 git commit 或 git push。任务规格也保存在工作区的 .sujinn/spec.md。",
+        );
+    }
     if let Some(note) = note {
         prompt.push_str(&format!("\n\n[补充要求或上次的错误]\n{note}"));
     }
@@ -2164,6 +3207,15 @@ mod tests {
             complexity: None,
             status: "active".into(),
             cwd: "/tmp/project".into(),
+            project_id: Some("p".into()),
+            branch: None,
+            worktree_path: None,
+            base_ref: None,
+            base_commit: None,
+            base_branch: None,
+            merged_at: None,
+            merge_error: None,
+            branch_deleted_at: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -2184,7 +3236,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let prompt = worker_prompt(&task, &subtask, Some("加上限流"));
+        let prompt = worker_prompt(&task, &subtask, Some("加上限流"), "/tmp/project");
         assert!(prompt.contains("加登录"));
         assert!(prompt.contains("登录成功"));
         assert!(prompt.contains("POST /login"));
@@ -2192,6 +3244,16 @@ mod tests {
         assert!(prompt.contains("可写"));
         assert!(prompt.contains("加上限流"));
         assert!(prompt.contains("/tmp/project"));
-        assert!(!worker_prompt(&task, &subtask, None).contains("只读"));
+        assert!(!worker_prompt(&task, &subtask, None, "/tmp/project").contains("只读"));
+
+        let mut worktree_task = task.clone();
+        worktree_task.cwd = "/repo/sub".into();
+        worktree_task.branch = Some("sujinn/x".into());
+        worktree_task.worktree_path = Some("/home/worktrees/wt".into());
+        let prompt = worker_prompt(&worktree_task, &subtask, None, "/home/worktrees/wt");
+        assert!(prompt.contains("/home/worktrees/wt"));
+        assert!(prompt.contains("[原始任务目录] /repo/sub"));
+        assert!(prompt.contains("[隔离分支] sujinn/x"));
+        assert!(prompt.contains(".sujinn/spec.md"));
     }
 }

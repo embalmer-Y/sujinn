@@ -7,9 +7,11 @@ import {
   parsePairingLink,
   type Bot,
   type Connection,
+  type Project,
   type ServerEvent,
   type Subtask,
   type Task,
+  type TaskDiffResult,
   type TaskDetail,
 } from './api'
 import TaskBoard, { type TaskAction } from './TaskBoard'
@@ -75,9 +77,13 @@ export default function App() {
   const [view, setView] = useState<'chat' | 'tasks'>('chat')
   const [tasks, setTasks] = useState<Task[]>([])
   const [botNames, setBotNames] = useState<Record<string, string>>({})
+  const [projectNames, setProjectNames] = useState<Record<string, string>>({})
   const [details, setDetails] = useState<Record<string, TaskDetail>>({})
   const [expanded, setExpanded] = useState<string | null>(null)
   const [activity, setActivity] = useState<Record<string, string>>({})
+  const [diffs, setDiffs] = useState<Record<string, TaskDiffResult>>({})
+  const [diffBusy, setDiffBusy] = useState<string | null>(null)
+  const [diffError, setDiffError] = useState<{ taskId: string; message: string } | null>(null)
   const [busyTask, setBusyTask] = useState<string | null>(null)
   const [taskError, setTaskError] = useState<string | null>(null)
 
@@ -128,6 +134,34 @@ export default function App() {
       setBotNames(names)
     } catch {
       /* 任务看板里的 Bot 名字只是辅助信息；取不到就用 id 前缀 */
+    }
+  }, [])
+
+  const refreshProjects = useCallback(async () => {
+    const client = clientRef.current
+    if (!client) return
+    try {
+      const result = await client.request('projects.list')
+      const names: Record<string, string> = {}
+      for (const project of (result.projects ?? []) as Project[]) names[project.id] = project.name
+      setProjectNames(names)
+    } catch {
+      /* 项目名只是辅助信息；取不到就不显示 */
+    }
+  }, [])
+
+  const loadDiff = useCallback(async (taskId: string) => {
+    const client = clientRef.current
+    if (!client) return
+    setDiffBusy(taskId)
+    setDiffError(null)
+    try {
+      const diff = (await client.request('tasks.diff', { task_id: taskId })) as TaskDiffResult
+      setDiffs((current) => ({ ...current, [taskId]: diff }))
+    } catch (diffFailure: any) {
+      setDiffError({ taskId, message: String(diffFailure?.message ?? diffFailure) })
+    } finally {
+      setDiffBusy((current) => (current === taskId ? null : current))
     }
   }, [])
 
@@ -194,6 +228,13 @@ export default function App() {
         const task = data.task as Task | undefined
         if (!task) return
         setTasks((current) => upsertTask(current, task))
+        setDiffs((current) => {
+          if (!(task.id in current)) return current
+          const next = { ...current }
+          delete next[task.id]
+          return next
+        })
+        setDiffError((current) => (current?.taskId === task.id ? null : current))
         if (expandedRef.current === task.id) void loadDetail(task.id)
         return
       }
@@ -288,6 +329,7 @@ export default function App() {
             await client.request('events.subscribe', {})
             void refreshTasks()
             void refreshBots()
+            void refreshProjects()
             const open = expandedRef.current
             if (open) void loadDetail(open)
           } catch {
@@ -305,10 +347,11 @@ export default function App() {
       await subscribe(client, lastEventRef.current ?? client.hello.last_event_id)
       void refreshTasks()
       void refreshBots()
+      void refreshProjects()
       const open = expandedRef.current
       if (open) void loadDetail(open)
     },
-    [handleEvent, subscribe, refreshTasks, refreshBots, loadDetail],
+    [handleEvent, subscribe, refreshTasks, refreshBots, refreshProjects, loadDetail],
   )
 
   useEffect(() => {
@@ -358,9 +401,10 @@ export default function App() {
     if (view !== 'tasks') return
     void refreshTasks()
     void refreshBots()
+    void refreshProjects()
     const open = expandedRef.current
     if (open) void loadDetail(open)
-  }, [view, refreshTasks, refreshBots, loadDetail])
+  }, [view, refreshTasks, refreshBots, refreshProjects, loadDetail])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: 'end' })
@@ -436,9 +480,13 @@ export default function App() {
     setError(null)
     setTasks([])
     setBotNames({})
+    setProjectNames({})
     setDetails({})
     setExpanded(null)
     setActivity({})
+    setDiffs({})
+    setDiffBusy(null)
+    setDiffError(null)
     setTaskError(null)
     setView('chat')
     setConnected(false)
@@ -541,12 +589,17 @@ export default function App() {
             tasks={tasks}
             details={details}
             botNames={botNames}
+            projectNames={projectNames}
             expanded={expanded}
             activity={activity}
+            diffs={diffs}
+            diffBusy={diffBusy}
+            diffError={diffError}
             error={taskError}
             busyTask={busyTask}
             onToggle={toggleTask}
             onAction={(action, taskId) => void taskAction(action, taskId)}
+            onLoadDiff={(taskId) => void loadDiff(taskId)}
             onRefresh={() => void refreshTasks()}
           />
         )}

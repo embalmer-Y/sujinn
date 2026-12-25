@@ -12,6 +12,7 @@ pub mod idem;
 pub mod lock;
 pub mod messages;
 pub mod settings;
+pub mod workspace;
 
 pub use audit::audit;
 pub use auth::{AuthError, AuthStore, Device, Offer, Principal};

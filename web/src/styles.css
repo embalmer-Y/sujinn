@@ -439,3 +439,59 @@ code {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.task-git {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  word-break: break-all;
+}
+
+.callout {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg);
+  font-size: 13px;
+}
+
+.diff-view {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diff-view pre {
+  margin: 0;
+  padding: 6px;
+  border-radius: 6px;
+  background: var(--bg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+}
+
+.diff-files {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.diff-files li {
+  margin: 2px 0;
+  word-break: break-all;
+}
+
+.diff-path {
+  margin-right: 6px;
+}
+
+.commit {
+  font-size: 12px;
+  margin: 3px 0;
+  word-break: break-word;
+}

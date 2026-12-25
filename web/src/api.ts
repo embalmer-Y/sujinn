@@ -32,8 +32,56 @@ export interface Task {
   complexity?: string
   status: string
   cwd: string
+  project_id?: string
+  branch?: string
+  worktree_path?: string
+  base_ref?: string
+  base_commit?: string
+  base_branch?: string
+  merged_at?: number
+  merge_error?: string
+  branch_deleted_at?: number
   created_at: number
   updated_at: number
+}
+
+export interface Project {
+  id: string
+  name: string
+  path: string
+  kind: string
+  repo_root?: string
+  base_ref?: string
+  shared_dirs: string[]
+  copy_files: string[]
+  created_at: number
+  updated_at: number
+}
+
+export interface DiffFile {
+  path: string
+  additions: number
+  deletions: number
+  binary: boolean
+}
+
+export interface CommitInfo {
+  hash: string
+  author: string
+  date: string
+  subject: string
+}
+
+export interface TaskDiffResult {
+  task_id: string
+  branch?: string
+  base_ref?: string
+  base_commit?: string
+  head?: string
+  worktree_path?: string
+  diff_stat: string
+  files: DiffFile[]
+  commits: CommitInfo[]
 }
 
 export interface Bot {

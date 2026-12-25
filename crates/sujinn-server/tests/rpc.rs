@@ -105,6 +105,85 @@ fn configure_home(home: &Path, settings: &[(&str, &str)]) {
     }
 }
 
+fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap()
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let output = git(dir, args);
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_git_repo(path: &Path) {
+    let init = Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    git_ok(path, &["config", "user.name", "test"]);
+    git_ok(path, &["config", "user.email", "test@example.com"]);
+    std::fs::write(path.join("base.txt"), "base\n").unwrap();
+    git_ok(path, &["add", "."]);
+    git_ok(path, &["commit", "-q", "-m", "initial"]);
+}
+
+fn git_branch_exists(repo: &Path, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    git(repo, &["show-ref", "--verify", "--quiet", &full])
+        .status
+        .success()
+}
+
+async fn create_simple_task(
+    ws: &mut Ws,
+    id: u64,
+    bot_id: &str,
+    cwd: &Path,
+    title: &str,
+) -> TaskCreateResult {
+    let response = request(
+        ws,
+        id,
+        TASKS_CREATE,
+        json!({
+            "title": title,
+            "goal": "goal",
+            "spec": "# spec\n- acceptance",
+            "cwd": cwd.to_str().unwrap(),
+            "complexity": "simple",
+            "subtasks": [{
+                "title": "一步",
+                "description": "按规格完成这一步",
+                "acceptance": "结果可以验证",
+                "bot_id": bot_id,
+            }],
+        }),
+    )
+    .await;
+    assert!(response.ok, "{response:?}");
+    serde_json::from_value(response.r.unwrap()).unwrap()
+}
+
 fn hello(token: Option<&str>) -> String {
     json!({
         "t": "hello",
@@ -2086,4 +2165,521 @@ async fn only_one_write_subtask_runs_per_task() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no subtask started running");
+}
+
+#[tokio::test]
+async fn git_tasks_run_in_a_worktree_and_merge_into_the_base_branch() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    init_git_repo(project.path());
+    let server = Server::start_with(
+        home.path(),
+        &[],
+        &[
+            ("SUJINN_STUB_WRITE_FILE", "feature.txt"),
+            ("SUJINN_STUB_WRITE_CONTENT", "from the worker\n"),
+        ],
+    );
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "加一个功能").await;
+    let task = created.task.clone();
+    assert!(
+        task.project_id.is_some(),
+        "a git task must be attached to a project: {task:?}"
+    );
+    let branch = task.branch.clone().expect("a git task has a branch");
+    let worktree = PathBuf::from(
+        task.worktree_path
+            .clone()
+            .expect("a git task has a worktree"),
+    );
+    assert!(worktree.is_dir());
+    assert_ne!(
+        worktree.canonicalize().unwrap(),
+        project.path().canonicalize().unwrap()
+    );
+    assert!(worktree.join(".sujinn/spec.md").is_file());
+    assert!(!project.path().join("feature.txt").exists());
+
+    let subtask_id = created.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &task.id, &subtask_id, "awaiting_review").await;
+    assert!(
+        worktree.join("feature.txt").is_file(),
+        "the worker must write inside the worktree"
+    );
+    assert!(!project.path().join("feature.txt").exists());
+
+    let accepted = request(
+        &mut ws,
+        3,
+        SUBTASKS_ACCEPT,
+        json!({ "subtask_id": subtask_id }),
+    )
+    .await;
+    assert!(accepted.ok, "{accepted:?}");
+    let accepted: SubtaskResult = serde_json::from_value(accepted.r.unwrap()).unwrap();
+    let task_after = accepted.task.expect("accept returns the task");
+    assert_eq!(task_after.status, "awaiting_merge");
+    assert_eq!(
+        task_after.worktree_path.as_deref(),
+        Some(worktree.to_str().unwrap())
+    );
+    assert_eq!(
+        git_ok(&worktree, &["status", "--porcelain"]),
+        "",
+        "the worktree should be clean after the automatic commit"
+    );
+    assert_ne!(
+        git_ok(&worktree, &["rev-parse", "HEAD"]),
+        task_after.base_commit.clone().unwrap()
+    );
+
+    let diff = request(&mut ws, 4, TASKS_DIFF, json!({ "task_id": task.id })).await;
+    assert!(diff.ok, "{diff:?}");
+    let diff: TaskDiffResult = serde_json::from_value(diff.r.unwrap()).unwrap();
+    assert!(
+        diff.files.iter().any(|file| file.path == "feature.txt"),
+        "{diff:?}"
+    );
+    assert!(diff.diff_stat.contains("feature.txt"), "{diff:?}");
+    assert!(
+        !diff.files.iter().any(|file| file.path.contains(".sujinn")),
+        "spec metadata must not enter the task commit: {diff:?}"
+    );
+    assert!(!diff.commits.is_empty(), "{diff:?}");
+
+    // 主检出不干净时不能合并。
+    std::fs::write(project.path().join("dirty.txt"), "dirty\n").unwrap();
+    let dirty = request(
+        &mut ws,
+        5,
+        TASKS_MERGE,
+        json!({ "task_id": task.id, "action": "merge" }),
+    )
+    .await;
+    let error = dirty.e.expect("a dirty main checkout must be refused");
+    assert_eq!(error.code, "invalid_params");
+    assert!(error.message.contains("not clean"), "{error:?}");
+    let detail = request(&mut ws, 6, TASKS_GET, json!({ "task_id": task.id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert_eq!(detail.task.status, "awaiting_merge");
+    std::fs::remove_file(project.path().join("dirty.txt")).unwrap();
+
+    let merged = request(
+        &mut ws,
+        7,
+        TASKS_MERGE,
+        json!({ "task_id": task.id, "action": "merge" }),
+    )
+    .await;
+    assert!(merged.ok, "{merged:?}");
+    let merged: TaskMergeResult = serde_json::from_value(merged.r.unwrap()).unwrap();
+    assert!(merged.merged);
+    assert_eq!(merged.action, "merge");
+    assert_eq!(merged.task.status, "done");
+    assert!(merged.task.merged_at.is_some());
+    assert!(merged.task.worktree_path.is_none());
+    assert_eq!(merged.task.branch.as_deref(), Some(branch.as_str()));
+    assert!(!worktree.exists());
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("feature.txt")).unwrap(),
+        "from the worker\n"
+    );
+    assert!(git_branch_exists(project.path(), &branch));
+    assert_eq!(git_ok(project.path(), &["status", "--porcelain"]), "");
+
+    // 合并后的任务不能在原 worktree 上返工或重规划，要新建任务。
+    let retry = request(
+        &mut ws,
+        8,
+        SUBTASKS_RETRY,
+        json!({ "subtask_id": subtask_id }),
+    )
+    .await;
+    let error = retry.e.expect("retry after merge must be refused");
+    assert_eq!(error.code, "invalid_params");
+    assert!(error.message.contains("worktree"), "{error:?}");
+    let replan = request(
+        &mut ws,
+        9,
+        TASKS_UPDATE_PLAN,
+        json!({
+            "task_id": task.id,
+            "subtasks": [{
+                "title": "再一步",
+                "description": "d",
+                "acceptance": "a",
+                "bot_id": bot.id,
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(replan.e.unwrap().code, "invalid_params");
+}
+
+#[tokio::test]
+async fn project_configuration_shares_ignored_paths_with_the_worktree() {
+    let project = tempfile::tempdir().unwrap();
+    init_git_repo(project.path());
+    std::fs::write(project.path().join(".gitignore"), "vendor/\n.env\n").unwrap();
+    git_ok(project.path(), &["add", ".gitignore"]);
+    git_ok(
+        project.path(),
+        &["commit", "-q", "-m", "ignore local files"],
+    );
+    std::fs::create_dir_all(project.path().join("vendor")).unwrap();
+    std::fs::write(project.path().join("vendor/local.txt"), "shared\n").unwrap();
+    std::fs::write(project.path().join(".env"), "SECRET=1\n").unwrap();
+
+    let server = Server::start();
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let added = request(
+        &mut ws,
+        1,
+        PROJECTS_ADD,
+        json!({ "path": project.path(), "name": "测试仓库" }),
+    )
+    .await;
+    assert!(added.ok, "{added:?}");
+    let added: ProjectResult = serde_json::from_value(added.r.unwrap()).unwrap();
+    let project_id = added.project.id.clone();
+    assert_eq!(added.project.kind, "git");
+    assert_eq!(added.project.name, "测试仓库");
+    assert!(added.project.repo_root.is_some());
+
+    let configured = request(
+        &mut ws,
+        2,
+        PROJECTS_CONFIGURE,
+        json!({
+            "project_id": project_id,
+            "base_ref": "main",
+            "shared_dirs": ["vendor"],
+            "copy_files": [".env"],
+        }),
+    )
+    .await;
+    assert!(configured.ok, "{configured:?}");
+    let configured: ProjectResult = serde_json::from_value(configured.r.unwrap()).unwrap();
+    assert_eq!(configured.project.base_ref.as_deref(), Some("main"));
+    assert_eq!(configured.project.shared_dirs, vec!["vendor"]);
+    assert_eq!(configured.project.copy_files, vec![".env"]);
+
+    let not_ignored = request(
+        &mut ws,
+        3,
+        PROJECTS_CONFIGURE,
+        json!({ "project_id": project_id, "shared_dirs": ["base.txt"] }),
+    )
+    .await;
+    let error = not_ignored.e.expect("a tracked path must be refused");
+    assert_eq!(error.code, "invalid_params");
+    assert!(error.message.contains("ignored"), "{error:?}");
+    let escape = request(
+        &mut ws,
+        4,
+        PROJECTS_CONFIGURE,
+        json!({ "project_id": project_id, "copy_files": ["../outside"] }),
+    )
+    .await;
+    assert_eq!(escape.e.unwrap().code, "invalid_params");
+
+    let bot = create_stub_bot(&mut ws, 5, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 6, &bot.id, project.path(), "共享文件").await;
+    assert_eq!(
+        created.task.project_id.as_deref(),
+        Some(project_id.as_str())
+    );
+    assert_eq!(created.task.base_ref.as_deref(), Some("main"));
+    assert_eq!(created.task.base_branch.as_deref(), Some("main"));
+    let worktree = PathBuf::from(created.task.worktree_path.unwrap());
+    let link = worktree.join("vendor");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(link.join("local.txt")).unwrap(),
+        "shared\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join(".env")).unwrap(),
+        "SECRET=1\n"
+    );
+    assert_eq!(
+        git_ok(&worktree, &["status", "--porcelain"]),
+        "",
+        "shared and copied paths must stay ignored"
+    );
+    let listed = request(&mut ws, 7, PROJECTS_LIST, Value::Null).await;
+    let listed: ProjectListResult = serde_json::from_value(listed.r.unwrap()).unwrap();
+    assert_eq!(listed.projects.len(), 1);
+    assert_eq!(listed.projects[0].id, project_id);
+}
+
+#[tokio::test]
+async fn keep_and_discard_actions_remove_worktrees_and_choose_branch_retention() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    init_git_repo(project.path());
+    let server = Server::start_with(
+        home.path(),
+        &[],
+        &[
+            ("SUJINN_STUB_WRITE_FILE", "artifact.txt"),
+            ("SUJINN_STUB_WRITE_CONTENT", "artifact\n"),
+        ],
+    );
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+
+    // keep：worktree 删除、分支保留、不合并。
+    let first = create_simple_task(&mut ws, 2, &bot.id, project.path(), "保留分支").await;
+    let first_branch = first.task.branch.clone().unwrap();
+    let first_worktree = PathBuf::from(first.task.worktree_path.clone().unwrap());
+    let first_sub = first.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &first.task.id, &first_sub, "awaiting_review").await;
+    let accepted = request(
+        &mut ws,
+        3,
+        SUBTASKS_ACCEPT,
+        json!({ "subtask_id": first_sub }),
+    )
+    .await;
+    assert!(accepted.ok, "{accepted:?}");
+    let kept = request(
+        &mut ws,
+        4,
+        TASKS_MERGE,
+        json!({ "task_id": first.task.id, "action": "keep" }),
+    )
+    .await;
+    assert!(kept.ok, "{kept:?}");
+    let kept: TaskMergeResult = serde_json::from_value(kept.r.unwrap()).unwrap();
+    assert!(!kept.merged);
+    assert_eq!(kept.task.status, "done");
+    assert!(kept.task.merged_at.is_none());
+    assert!(kept.task.worktree_path.is_none());
+    assert!(!first_worktree.exists());
+    assert!(git_branch_exists(project.path(), &first_branch));
+    assert!(!project.path().join("artifact.txt").exists());
+
+    // discard：worktree 和分支都删除。
+    let second = create_simple_task(&mut ws, 5, &bot.id, project.path(), "丢弃分支").await;
+    let second_branch = second.task.branch.clone().unwrap();
+    let second_worktree = PathBuf::from(second.task.worktree_path.clone().unwrap());
+    let second_sub = second.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &second.task.id, &second_sub, "awaiting_review").await;
+    let accepted = request(
+        &mut ws,
+        6,
+        SUBTASKS_ACCEPT,
+        json!({ "subtask_id": second_sub }),
+    )
+    .await;
+    assert!(accepted.ok, "{accepted:?}");
+    let discarded = request(
+        &mut ws,
+        7,
+        TASKS_MERGE,
+        json!({ "task_id": second.task.id, "action": "discard" }),
+    )
+    .await;
+    assert!(discarded.ok, "{discarded:?}");
+    let discarded: TaskMergeResult = serde_json::from_value(discarded.r.unwrap()).unwrap();
+    assert!(!discarded.merged);
+    assert_eq!(discarded.task.status, "cancelled");
+    assert!(discarded.task.branch_deleted_at.is_some());
+    assert!(discarded.task.worktree_path.is_none());
+    assert!(!second_worktree.exists());
+    assert!(!git_branch_exists(project.path(), &second_branch));
+    assert!(!project.path().join("artifact.txt").exists());
+}
+
+#[tokio::test]
+async fn merge_conflict_pauses_the_task_and_leaves_the_main_checkout_clean() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    init_git_repo(project.path());
+    let server = Server::start_with(
+        home.path(),
+        &[],
+        &[
+            ("SUJINN_STUB_WRITE_FILE", "conflict.txt"),
+            ("SUJINN_STUB_WRITE_CONTENT", "task side\n"),
+        ],
+    );
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "冲突任务").await;
+    let branch = created.task.branch.clone().unwrap();
+    let worktree = PathBuf::from(created.task.worktree_path.clone().unwrap());
+    let sub = created.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &created.task.id, &sub, "awaiting_review").await;
+    let accepted = request(&mut ws, 3, SUBTASKS_ACCEPT, json!({ "subtask_id": sub })).await;
+    assert!(accepted.ok, "{accepted:?}");
+
+    std::fs::write(project.path().join("conflict.txt"), "main side\n").unwrap();
+    git_ok(project.path(), &["add", "conflict.txt"]);
+    git_ok(project.path(), &["commit", "-q", "-m", "main side"]);
+    let conflict = request(
+        &mut ws,
+        4,
+        TASKS_MERGE,
+        json!({ "task_id": created.task.id, "action": "merge" }),
+    )
+    .await;
+    let error = conflict.e.expect("the merge should conflict");
+    assert_eq!(error.code, "merge_conflict");
+    assert!(error.message.contains("paused"), "{error:?}");
+    let detail = request(&mut ws, 5, TASKS_GET, json!({ "task_id": created.task.id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert_eq!(detail.task.status, "paused");
+    assert!(
+        detail
+            .task
+            .merge_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("conflict"),
+        "{detail:?}"
+    );
+    assert!(worktree.is_dir());
+    assert!(git_branch_exists(project.path(), &branch));
+    assert_eq!(git_ok(project.path(), &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("conflict.txt")).unwrap(),
+        "main side\n"
+    );
+
+    let discarded = request(
+        &mut ws,
+        6,
+        TASKS_MERGE,
+        json!({ "task_id": created.task.id, "action": "discard" }),
+    )
+    .await;
+    assert!(discarded.ok, "{discarded:?}");
+    let discarded: TaskMergeResult = serde_json::from_value(discarded.r.unwrap()).unwrap();
+    assert_eq!(discarded.task.status, "cancelled");
+    assert!(!worktree.exists());
+    assert!(!git_branch_exists(project.path(), &branch));
+}
+
+#[tokio::test]
+async fn merged_branches_are_cleaned_up_after_cleanup_days() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    init_git_repo(project.path());
+    configure_home(home.path(), &[("workspace.cleanup_days", "0")]);
+    let mut server = Server::start_with(
+        home.path(),
+        &[],
+        &[
+            ("SUJINN_STUB_WRITE_FILE", "feature.txt"),
+            ("SUJINN_STUB_WRITE_CONTENT", "feature\n"),
+        ],
+    );
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let bot = create_stub_bot(&mut ws, 1, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 2, &bot.id, project.path(), "清理分支").await;
+    let task_id = created.task.id.clone();
+    let branch = created.task.branch.clone().unwrap();
+    let sub = created.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &task_id, &sub, "awaiting_review").await;
+    let accepted = request(&mut ws, 3, SUBTASKS_ACCEPT, json!({ "subtask_id": sub })).await;
+    assert!(accepted.ok, "{accepted:?}");
+    let merged = request(
+        &mut ws,
+        4,
+        TASKS_MERGE,
+        json!({ "task_id": task_id, "action": "merge" }),
+    )
+    .await;
+    assert!(merged.ok, "{merged:?}");
+    assert!(git_branch_exists(project.path(), &branch));
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    drop(ws);
+
+    // 重新启动会运行合并分支的清理（cleanup_days=0）。
+    let server = Server::start_in(home.path());
+    assert!(!git_branch_exists(project.path(), &branch));
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let detail = request(&mut ws, 5, TASKS_GET, json!({ "task_id": task_id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert!(detail.task.branch_deleted_at.is_some(), "{detail:?}");
+    assert_eq!(detail.task.status, "done");
+}
+
+#[tokio::test]
+async fn task_base_ref_is_used_and_merge_requires_that_branch_checked_out() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    init_git_repo(project.path());
+    git_ok(project.path(), &["branch", "next"]);
+    let server = Server::start_with(
+        home.path(),
+        &[],
+        &[
+            ("SUJINN_STUB_WRITE_FILE", "nextfile.txt"),
+            ("SUJINN_STUB_WRITE_CONTENT", "next\n"),
+        ],
+    );
+    let (mut ws, _) = connect_ws(&server, &server.auth_token).await;
+    let added = request(&mut ws, 1, PROJECTS_ADD, json!({ "path": project.path() })).await;
+    assert!(added.ok, "{added:?}");
+    let added: ProjectResult = serde_json::from_value(added.r.unwrap()).unwrap();
+    let configured = request(
+        &mut ws,
+        2,
+        PROJECTS_CONFIGURE,
+        json!({ "project_id": added.project.id, "base_ref": "next" }),
+    )
+    .await;
+    assert!(configured.ok, "{configured:?}");
+    let bot = create_stub_bot(&mut ws, 3, "实现者", "write").await;
+    let created = create_simple_task(&mut ws, 4, &bot.id, project.path(), "从 next 切出").await;
+    assert_eq!(created.task.base_ref.as_deref(), Some("next"));
+    assert_eq!(created.task.base_branch.as_deref(), Some("next"));
+    let sub = created.subtasks[0].id.clone();
+    wait_for_one_subtask(&mut ws, &created.task.id, &sub, "awaiting_review").await;
+    let accepted = request(&mut ws, 5, SUBTASKS_ACCEPT, json!({ "subtask_id": sub })).await;
+    assert!(accepted.ok, "{accepted:?}");
+
+    // 主检出还在 main 上，不能直接合并进 next。
+    let refused = request(
+        &mut ws,
+        6,
+        TASKS_MERGE,
+        json!({ "task_id": created.task.id, "action": "merge" }),
+    )
+    .await;
+    let error = refused
+        .e
+        .expect("merge must require the base branch checked out");
+    assert_eq!(error.code, "invalid_params");
+    assert!(error.message.contains("switch to `next`"), "{error:?}");
+    let detail = request(&mut ws, 7, TASKS_GET, json!({ "task_id": created.task.id })).await;
+    let detail: TaskDetail = serde_json::from_value(detail.r.unwrap()).unwrap();
+    assert_eq!(detail.task.status, "awaiting_merge");
+
+    git_ok(project.path(), &["checkout", "-q", "next"]);
+    let merged = request(
+        &mut ws,
+        8,
+        TASKS_MERGE,
+        json!({ "task_id": created.task.id, "action": "merge" }),
+    )
+    .await;
+    assert!(merged.ok, "{merged:?}");
+    let merged: TaskMergeResult = serde_json::from_value(merged.r.unwrap()).unwrap();
+    assert_eq!(merged.task.status, "done");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("nextfile.txt")).unwrap(),
+        "next\n"
+    );
 }

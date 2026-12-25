@@ -143,6 +143,33 @@ const MIGRATIONS: &[(i64, &str)] = &[
         ALTER TABLE subtasks ADD COLUMN last_error TEXT;
         "#,
     ),
+    (
+        6,
+        r#"
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            repo_root TEXT,
+            base_ref TEXT,
+            shared_dirs TEXT NOT NULL DEFAULT '[]',
+            copy_files TEXT NOT NULL DEFAULT '[]',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        ALTER TABLE tasks ADD COLUMN project_id TEXT;
+        ALTER TABLE tasks ADD COLUMN branch TEXT;
+        ALTER TABLE tasks ADD COLUMN worktree_path TEXT;
+        ALTER TABLE tasks ADD COLUMN base_ref TEXT;
+        ALTER TABLE tasks ADD COLUMN base_commit TEXT;
+        ALTER TABLE tasks ADD COLUMN base_branch TEXT;
+        ALTER TABLE tasks ADD COLUMN merged_at INTEGER;
+        ALTER TABLE tasks ADD COLUMN merge_error TEXT;
+        ALTER TABLE tasks ADD COLUMN branch_deleted_at INTEGER;
+        CREATE INDEX tasks_project ON tasks(project_id);
+        "#,
+    ),
 ];
 
 /// SQLite 封装。一个连接加一把锁：查询都很小，够用；写操作由调用方串行化。
@@ -254,20 +281,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sujinn.db");
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
         let tables: i64 = db
             .with(|conn| {
                 Ok(conn.query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('events','messages','settings','audit','devices','pairing_offers','bots','tasks','subtasks','attempts')",
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('events','messages','settings','audit','devices','pairing_offers','bots','tasks','subtasks','attempts','projects')",
                     [],
                     |row| row.get(0),
                 )?)
             })
             .unwrap();
-        assert_eq!(tables, 10);
+        assert_eq!(tables, 11);
     }
 
     #[test]

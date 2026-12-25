@@ -188,6 +188,11 @@ pub const TASKS_UPDATE_PLAN: &str = "tasks.updatePlan";
 pub const TASKS_PAUSE: &str = "tasks.pause";
 pub const TASKS_RESUME: &str = "tasks.resume";
 pub const TASKS_CANCEL: &str = "tasks.cancel";
+pub const TASKS_DIFF: &str = "tasks.diff";
+pub const TASKS_MERGE: &str = "tasks.merge";
+pub const PROJECTS_LIST: &str = "projects.list";
+pub const PROJECTS_ADD: &str = "projects.add";
+pub const PROJECTS_CONFIGURE: &str = "projects.configure";
 pub const SUBTASKS_GET: &str = "subtasks.get";
 pub const SUBTASKS_ACCEPT: &str = "subtasks.accept";
 pub const SUBTASKS_RETRY: &str = "subtasks.retry";
@@ -211,6 +216,124 @@ pub const KIND_SUBTASK_FINISHED: &str = "subtask.finished";
 pub const KIND_SUBTASK_FAILED: &str = "subtask.failed";
 /// 任务的全部子任务都验收通过。
 pub const KIND_TASK_ALL_DONE: &str = "task.all_done";
+
+// ── M4：项目、worktree 与合并 ──────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// 项目根目录（git 项目是仓库根）。
+    pub path: String,
+    /// `git` 或 `folder`。
+    pub kind: String,
+    /// git 仓库根（普通文件夹项目没有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    /// 任务 worktree 的起点 ref；省略时用创建任务时的当前 HEAD。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// 从项目目录软链到 worktree 的、被 gitignore 的相对路径。
+    #[serde(default)]
+    pub shared_dirs: Vec<String>,
+    /// 从项目目录复制到 worktree 的、被 gitignore 的相对文件。
+    #[serde(default)]
+    pub copy_files: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectAddParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectConfigureParams {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 空字符串清除 base_ref。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// 空数组清除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_dirs: Option<Vec<String>>,
+    /// 空数组清除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_files: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectListResult {
+    pub projects: Vec<Project>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectResult {
+    pub project: Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffFile {
+    pub path: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommitInfo {
+    pub hash: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskDiffResult {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub diff_stat: String,
+    #[serde(default)]
+    pub files: Vec<DiffFile>,
+    #[serde(default)]
+    pub commits: Vec<CommitInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskMergeParams {
+    pub task_id: String,
+    /// `merge`、`keep` 或 `discard`。
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskMergeResult {
+    pub task: Task,
+    pub subtasks: Vec<Subtask>,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
 
 /// 一个长期存在的 Bot。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,10 +423,33 @@ pub struct Task {
     pub spec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub complexity: Option<String>,
-    /// `active`、`paused`、`done`、`failed`、`cancelled` 等。
+    /// `active`、`paused`、`awaiting_merge`、`done`、`failed`、`cancelled` 等。
     pub status: String,
     /// 任务工作区（M4 之前就是项目目录）。
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// git 项目的任务分支和 worktree；普通文件夹项目为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// base_ref 是本地分支时的分支名；合并需要它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// 合并成功的时间；保留分支但没合并时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<i64>,
+    /// 最近一次合并失败（例如冲突）的说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_error: Option<String>,
+    /// 合并后的分支在清理时被删除的时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_deleted_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -358,6 +504,9 @@ pub struct TaskCreateParams {
     pub spec: String,
     /// 任务工作区：一个已存在的绝对路径。
     pub cwd: String,
+    /// 可选的项目 id。省略时按 cwd 自动匹配或登记项目。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// 复杂度：`trivial`、`simple`、`moderate` 或 `complex`。系统按它校验团队和子任务规模；
     /// 省略时（旧客户端）只按全局硬上限校验。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -431,4 +580,7 @@ pub struct SubtaskSendParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubtaskResult {
     pub subtask: Subtask,
+    /// 验收后任务的当前状态（例如进入 awaiting_merge）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<Task>,
 }

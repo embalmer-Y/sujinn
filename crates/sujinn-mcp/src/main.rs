@@ -68,11 +68,15 @@ fn idempotent_method(method: &str) -> bool {
         BOTS_CREATE
             | BOTS_UPDATE
             | BOTS_ARCHIVE
+            | PROJECTS_ADD
+            | PROJECTS_CONFIGURE
             | TASKS_CREATE
             | TASKS_UPDATE_PLAN
             | TASKS_PAUSE
             | TASKS_RESUME
             | TASKS_CANCEL
+            | TASKS_DIFF
+            | TASKS_MERGE
             | SUBTASKS_ACCEPT
             | SUBTASKS_RETRY
             | SUBTASKS_SEND
@@ -160,6 +164,9 @@ struct TaskCreateInput {
     spec: String,
     /// 任务工作区：一个已存在的绝对目录
     cwd: String,
+    /// 可选的项目 id；省略时按 cwd 自动匹配或登记项目
+    #[serde(default)]
+    project_id: Option<String>,
     /// 复杂度：trivial（1 子任务）/ simple（1–2）/ moderate（3–6）/ complex（5–12 子任务），
     /// 系统会按它校验团队和子任务数量
     complexity: String,
@@ -184,6 +191,39 @@ struct TaskUpdatePlanInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TaskIdInput {
     task_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectAddInput {
+    /// 项目目录：git 仓库（会自动取仓库根）或普通文件夹
+    path: String,
+    /// 项目名称，可选；默认用目录名
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectConfigureInput {
+    project_id: String,
+    /// 新的名称，可选
+    #[serde(default)]
+    name: Option<String>,
+    /// worktree 的起点 ref（分支、tag 或 commit）；空字符串清除。只有 git 项目支持
+    #[serde(default)]
+    base_ref: Option<String>,
+    /// 从主项目软链到 worktree 的 gitignore 路径；空数组清除
+    #[serde(default)]
+    shared_dirs: Option<Vec<String>>,
+    /// 从主项目复制到 worktree 的 gitignore 文件；空数组清除
+    #[serde(default)]
+    copy_files: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TaskMergeInput {
+    task_id: String,
+    /// merge=合并到 base 分支；keep=保留分支并删除 worktree；discard=丢弃 worktree 和分支
+    action: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -296,8 +336,57 @@ impl Sujinn {
     }
 
     #[tool(
+        name = "project_list",
+        description = "列出登记过的项目（git 仓库或普通文件夹）、它们的 base_ref、shared_dirs 和 copy_files。"
+    )]
+    async fn project_list(&self) -> Result<Json<Value>, ErrorData> {
+        self.call(PROJECTS_LIST, Value::Null).await
+    }
+
+    #[tool(
+        name = "project_add",
+        description = "登记一个项目。git 仓库会记录仓库根，任务会为它创建 worktree；普通文件夹原地工作。"
+    )]
+    async fn project_add(
+        &self,
+        Parameters(input): Parameters<ProjectAddInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let params = ProjectAddParams {
+            path: input.path,
+            name: input.name,
+        };
+        self.call(
+            PROJECTS_ADD,
+            serde_json::to_value(params).map_err(|e| tool_error(e.to_string()))?,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "project_configure",
+        description = "配置项目：名称、worktree 的起点 base_ref、共享的 shared_dirs（软链）和复制的 copy_files。后两者必须是 gitignore 的相对路径；空数组/空 base_ref 会清除。"
+    )]
+    async fn project_configure(
+        &self,
+        Parameters(input): Parameters<ProjectConfigureInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let params = ProjectConfigureParams {
+            project_id: input.project_id,
+            name: input.name,
+            base_ref: input.base_ref,
+            shared_dirs: input.shared_dirs,
+            copy_files: input.copy_files,
+        };
+        self.call(
+            PROJECTS_CONFIGURE,
+            serde_json::to_value(params).map_err(|e| tool_error(e.to_string()))?,
+        )
+        .await
+    }
+
+    #[tool(
         name = "task_create",
-        description = "创建一个任务和它的子任务。服务端会按依赖和单写者规则自动派发子任务；子任务执行完会以 [系统事件] 消息通知你，不要轮询。"
+        description = "创建一个任务和它的子任务。服务端会按依赖和单写者规则自动派发子任务；git 仓库里的任务会创建隔离 worktree 和分支。子任务执行完会以 [系统事件] 消息通知你，不要轮询。"
     )]
     async fn task_create(
         &self,
@@ -309,6 +398,7 @@ impl Sujinn {
             goal: input.goal,
             spec: input.spec,
             cwd: input.cwd,
+            project_id: input.project_id,
             complexity: Some(input.complexity),
             subtasks,
         };
@@ -398,6 +488,37 @@ impl Sujinn {
     }
 
     #[tool(
+        name = "task_diff",
+        description = "查看 git 任务分支相对 base 的改动（diff_stat、文件增删行数、提交列表）。会先把 worktree 中的改动提交到任务分支。"
+    )]
+    async fn task_diff(
+        &self,
+        Parameters(input): Parameters<TaskIdInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call(TASKS_DIFF, json!({ "task_id": input.task_id }))
+            .await
+    }
+
+    #[tool(
+        name = "task_merge",
+        description = "处理一个等待合并的 git 任务：action=merge 合并到 base 分支（主检出必须干净且在该分支）；keep 保留分支并删除 worktree；discard 丢弃 worktree 和分支。先用 task_diff 给用户看改动并让用户选择，不要替用户决定。冲突时任务会被暂停。"
+    )]
+    async fn task_merge(
+        &self,
+        Parameters(input): Parameters<TaskMergeInput>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let params = TaskMergeParams {
+            task_id: input.task_id,
+            action: input.action,
+        };
+        self.call(
+            TASKS_MERGE,
+            serde_json::to_value(params).map_err(|e| tool_error(e.to_string()))?,
+        )
+        .await
+    }
+
+    #[tool(
         name = "subtask_get",
         description = "查看一个子任务的当前状态、结果和最近一次错误。"
     )]
@@ -411,7 +532,7 @@ impl Sujinn {
 
     #[tool(
         name = "subtask_accept",
-        description = "验收通过一个处于 awaiting_review 的子任务。所有子任务都通过后任务自动完成。"
+        description = "验收通过一个处于 awaiting_review 的子任务。所有子任务都通过后：普通文件夹任务直接完成；git 任务进入 awaiting_merge（先 task_diff 再让用户选择 task_merge 的动作）。"
     )]
     async fn subtask_accept(
         &self,
@@ -491,6 +612,9 @@ mod tests {
             "bot_create",
             "bot_update",
             "bot_archive",
+            "project_list",
+            "project_add",
+            "project_configure",
             "task_create",
             "task_get",
             "task_list",
@@ -498,6 +622,8 @@ mod tests {
             "task_pause",
             "task_resume",
             "task_cancel",
+            "task_diff",
+            "task_merge",
             "subtask_get",
             "subtask_accept",
             "subtask_retry",

@@ -14,11 +14,10 @@
 | `crates/sujinn-server/src/conn.rs`（握手限时、连接上限、关闭码） | Orca | `src/main/runtime/rpc/server/runtime-rpc-lifecycle.ts` | MIT | 参考，未逐行移植 |
 | `crates/sujinn-adapters/src/dsh.rs` | Orca | `src/main/dsh/dsh-acp-launch-spec.ts`、`src/main/acp/**` | MIT | 已移植 |
 | `crates/sujinn-adapters/src/launch.rs` | Orca | `src/main/dsh/dsh-acp-launch-spec.ts` 的 `deliverDshInstructions` 与 `acp/launch` 的启动 patch | MIT | 已移植 |
-| `crates/sujinn-core/src/workspace.rs` | Orca | `src/main/git/worktrees/**`、`src/shared/worktree/**` | MIT | 计划中（M4） |
+| `crates/sujinn-core/src/workspace.rs` | Orca | `src/main/git/worktrees/**`、`src/shared/worktree/**` | MIT | 参考，未逐行移植（M4 自研，git 命令行实现） |
 | `crates/sujinn-server/src/orchestrator.rs` | Orca | `src/main/runtime/orchestration/**`（只参考实体模型与调度语义，未移植代码） | MIT | 参考，未逐行移植 |
-| `crates/sujinn-core/src/orchestrator/**` | Orca | `src/main/runtime/orchestration/**` | MIT | 计划中（M3） |
 | `crates/sujinn-core/src/memory/**` | KiroCrew | `src/kiro_crew/vector_memory*.py`、`embeddings*.py`、`history_consolidation*.py` | Apache-2.0 | 计划中（M5） |
-| `crates/sujinn-core/src/taskrunner.rs` | KiroCrew | `src/kiro_crew/taskrunner.py`、`src/kiro_crew/taskrunner_parts/*` | Apache-2.0 | 计划中（M3） |
-| `crates/sujinn-server/src/auth.rs` | KiroCrew | `src/kiro_crew/dashboard/server.py`、`dashboard/token_auth*.py`、`dashboard/ws.py` | Apache-2.0 | 计划中（M1） |
 
 只参考、不移植的：Orca 的应用层端到端加密与中继；KiroCrew 的 SSH 隧道加 iframe 代理。文档里写"参考"，不标成派生。
+
+M3/M4 的编排器、任务调度、重试和 worktree 生命周期是 Rust 自研实现，只参考了 Orca 和 KiroCrew 的行为；没有创建 `sujinn-core/src/taskrunner.rs`。工作区模块用 git 命令行实现，也没有复制上游源码。
