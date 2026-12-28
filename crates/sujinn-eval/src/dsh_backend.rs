@@ -1,0 +1,391 @@
+//! DSH 执行器 + 独立验收 + 开发网关用量归集。
+//!
+//! 模型调用由 DSH（ACP）完成，模型路由必须由调用方通过
+//! `DshAdapter::with_provider` 指向开发网关。每次 run 使用唯一的
+//! `SUJINN_TASK_TOKEN`，执行后从网关 `/v1/usage` 读取该 token 的汇总用量，
+//! 再通过 `AcceptanceVerifier`（独立于模型自报）决定 success。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use serde::Deserialize;
+use sujinn_adapters::{AgentAdapter, DshAdapter, Permission, WorkerHandle, WorkerRequest};
+use sujinn_core::cost::{PriceTable, TaskOutcomeKind, TokenUsage};
+use uuid::Uuid;
+
+use crate::{EvalBackend, EvalTask, RunOutput, RunRequest};
+
+pub const TASK_TOKEN_ENV: &str = "SUJINN_TASK_TOKEN";
+const EVAL_SYSTEM_PROMPT: &str = "You are a sujinn eval worker. Complete the user's task. When finished, reply with the final answer. Do not ask follow-up questions.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verification {
+    pub accepted: bool,
+    /// 必须由独立验收器给出，例如 `acceptance_script_passed`。
+    pub success_basis: String,
+    pub failure_class: Option<String>,
+}
+
+#[async_trait]
+pub trait AcceptanceVerifier: Send + Sync {
+    async fn verify(
+        &self,
+        task: &EvalTask,
+        workspace: &Path,
+        final_text: &str,
+    ) -> Result<Verification>;
+}
+
+#[derive(Debug, Clone)]
+pub struct PriceConfig {
+    pub provider: String,
+    pub model: String,
+    pub table: PriceTable,
+}
+
+#[derive(Debug, Deserialize)]
+struct GatewayUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cache_read_tokens: u64,
+    reasoning_tokens: u64,
+}
+
+pub struct DshEvalBackend {
+    adapter: DshAdapter,
+    work_root: PathBuf,
+    gateway_root_url: Option<String>,
+    price: Option<PriceConfig>,
+    verifier: Arc<dyn AcceptanceVerifier>,
+    timeout: Duration,
+    http: reqwest::Client,
+}
+
+impl DshEvalBackend {
+    pub fn new(
+        adapter: DshAdapter,
+        work_root: impl Into<PathBuf>,
+        verifier: Arc<dyn AcceptanceVerifier>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            adapter,
+            work_root: work_root.into(),
+            gateway_root_url: None,
+            price: None,
+            verifier,
+            timeout: Duration::from_secs(600),
+            http,
+        }
+    }
+
+    /// 网关根地址，例如 `http://127.0.0.1:8787`；DSH 的 provider base URL
+    /// 应由调用方设为 `<root>/v1`。
+    pub fn with_gateway(mut self, root_url: impl Into<String>) -> Self {
+        self.gateway_root_url = Some(root_url.into());
+        self
+    }
+
+    pub fn with_price(mut self, price: PriceConfig) -> Self {
+        self.price = Some(price);
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    async fn fetch_usage(&self, token: &str) -> Result<GatewayUsage> {
+        let Some(root) = &self.gateway_root_url else {
+            return Ok(GatewayUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cache_read_tokens: 0,
+                reasoning_tokens: 0,
+            });
+        };
+        let url = format!("{}/v1/usage", root.trim_end_matches('/'));
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .with_context(|| format!("query gateway usage at {url}"))?;
+        if !response.status().is_success() {
+            bail!("gateway usage query failed: {}", response.status());
+        }
+        response
+            .json::<GatewayUsage>()
+            .await
+            .context("parse gateway usage response")
+    }
+
+    fn workspace_name(run_id: &str) -> String {
+        let safe: String = run_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.is_empty() {
+            "run".to_string()
+        } else {
+            safe
+        };
+        format!("{safe}-{}", Uuid::new_v4().simple())
+    }
+}
+
+#[async_trait]
+impl EvalBackend for DshEvalBackend {
+    async fn run(&self, request: RunRequest) -> Result<RunOutput> {
+        let started = Instant::now();
+        let workspace = self.work_root.join(Self::workspace_name(&request.run_id));
+        std::fs::create_dir_all(&workspace)
+            .with_context(|| format!("create eval workspace {}", workspace.display()))?;
+        let token = format!("eval-{}", Uuid::new_v4().simple());
+        let worker = WorkerRequest {
+            bot_id: "eval".into(),
+            subtask_id: request.run_id.clone(),
+            cwd: workspace.clone(),
+            prompt: request.task.prompt.clone(),
+            system_prompt: EVAL_SYSTEM_PROMPT.into(),
+            session_id: None,
+            permission: Permission::Write,
+            model: None,
+            reasoning_effort: None,
+            mcp_servers: vec![],
+            env: BTreeMap::from([(TASK_TOKEN_ENV.to_string(), token.clone())]),
+        };
+        let handle = self
+            .adapter
+            .start(worker)
+            .await
+            .context("start DSH eval worker")?;
+        let WorkerHandle {
+            mut events,
+            cancel,
+            done,
+        } = handle;
+        let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let (final_text, execution_error) = match tokio::time::timeout(self.timeout, done).await {
+            Ok(Ok(result)) => (result.final_text, result.error),
+            Ok(Err(error)) => (
+                String::new(),
+                Some(format!("DSH result channel closed: {error}")),
+            ),
+            Err(_) => {
+                cancel.cancel();
+                (String::new(), Some("DSH run timed out".to_string()))
+            }
+        };
+        cancel.cancel();
+        drain.abort();
+
+        let gateway_usage = self.fetch_usage(&token).await?;
+        let tokens = token_usage_from_gateway(&gateway_usage);
+        let cost_micros = match &self.price {
+            Some(price) => {
+                price
+                    .table
+                    .cost(&price.provider, &price.model, tokens)?
+                    .amount_micros
+            }
+            None => 0,
+        };
+        let (outcome, success_basis, failure_class) = if let Some(error) = execution_error {
+            (
+                TaskOutcomeKind::Failed,
+                Some("dsh_session_failed".to_string()),
+                Some(format!("dsh_error: {error}")),
+            )
+        } else {
+            match self
+                .verifier
+                .verify(&request.task, &workspace, &final_text)
+                .await
+            {
+                Ok(verification) if verification.accepted => (
+                    TaskOutcomeKind::Accepted,
+                    Some(verification.success_basis),
+                    verification.failure_class,
+                ),
+                Ok(verification) => (
+                    TaskOutcomeKind::Failed,
+                    Some(verification.success_basis),
+                    verification.failure_class,
+                ),
+                Err(error) => (
+                    TaskOutcomeKind::Failed,
+                    Some("verifier_error".to_string()),
+                    Some(format!("verifier_error: {error}")),
+                ),
+            }
+        };
+        let budget_exhausted = cost_micros > request.task.budget_micros;
+        Ok(RunOutput {
+            outcome,
+            success_basis,
+            cost_micros,
+            tokens,
+            wall_ms: started.elapsed().as_millis() as u64,
+            human_min: 0.0,
+            budget_exhausted,
+            failure_class,
+        })
+    }
+}
+
+fn token_usage_from_gateway(usage: &GatewayUsage) -> TokenUsage {
+    let cache_read = usage.cache_read_tokens;
+    let input_uncached = usage.prompt_tokens.saturating_sub(cache_read);
+    let reasoning = usage.reasoning_tokens;
+    let output_text = usage.completion_tokens.saturating_sub(reasoning);
+    TokenUsage::new(input_uncached, cache_read, 0, output_text, reasoning)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sujinn_adapters::DshProviderConfig;
+    use sujinn_core::cost::ModelPrice;
+
+    #[test]
+    fn converts_gateway_usage_to_exclusive_buckets() {
+        let usage = GatewayUsage {
+            prompt_tokens: 100,
+            completion_tokens: 40,
+            cache_read_tokens: 30,
+            reasoning_tokens: 5,
+        };
+        let tokens = token_usage_from_gateway(&usage);
+        assert_eq!(tokens.input_uncached, 70);
+        assert_eq!(tokens.cache_read, 30);
+        assert_eq!(tokens.cache_write, 0);
+        assert_eq!(tokens.output_text, 35);
+        assert_eq!(tokens.reasoning, 5);
+        assert_eq!(tokens.total, 140);
+    }
+
+    fn price_table() -> PriceTable {
+        PriceTable {
+            id: "test".into(),
+            currency: "CNY".into(),
+            effective_from: "2026-12-28".into(),
+            models: vec![ModelPrice {
+                provider: "sujinn-gateway".into(),
+                model: "sujinn-dev".into(),
+                model_version: None,
+                input_uncached_micros_per_million_tokens: 1_000_000,
+                cache_read_micros_per_million_tokens: 100_000,
+                cache_write_micros_per_million_tokens: 0,
+                output_micros_per_million_tokens: 2_000_000,
+                reasoning_micros_per_million_tokens: 2_000_000,
+                time_of_day: None,
+                service_tier: None,
+                notes: None,
+            }],
+        }
+    }
+
+    struct ContainsVerifier(&'static str);
+
+    #[async_trait]
+    impl AcceptanceVerifier for ContainsVerifier {
+        async fn verify(
+            &self,
+            _task: &EvalTask,
+            _workspace: &Path,
+            final_text: &str,
+        ) -> Result<Verification> {
+            let accepted = final_text.contains(self.0);
+            Ok(Verification {
+                accepted,
+                success_basis: "test_contains".into(),
+                failure_class: (!accepted).then(|| "text_mismatch".into()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local dsh binary; run manually with --ignored"]
+    async fn dsh_backend_reads_gateway_usage_and_runs_verifier() {
+        use sujinn_adapters::DshAdapter;
+        use sujinn_gateway::{GatewayConfig, GatewayState, UsageLedger, router};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(dir.path().join("usage.db")).unwrap();
+        let state = GatewayState::new(
+            GatewayConfig {
+                model: "sujinn-dev".into(),
+                mock_reply: "sujinn gateway mock answer".into(),
+                ..GatewayConfig::default()
+            },
+            ledger.clone(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let base_url = format!("http://{address}");
+        let adapter = DshAdapter::new(dir.path().join("acp"), Arc::new(sujinn_adapters::AllowAll))
+            .with_provider(DshProviderConfig {
+                provider: "sujinn-gateway".into(),
+                base_url: format!("{base_url}/v1"),
+                model: "sujinn-dev".into(),
+                api_key_env: TASK_TOKEN_ENV.into(),
+                display_name: None,
+            });
+        let backend = DshEvalBackend::new(
+            adapter,
+            dir.path().join("runs"),
+            Arc::new(ContainsVerifier("sujinn gateway mock answer")),
+        )
+        .with_gateway(base_url)
+        .with_price(PriceConfig {
+            provider: "sujinn-gateway".into(),
+            model: "sujinn-dev".into(),
+            table: price_table(),
+        })
+        .with_timeout(Duration::from_secs(30));
+        let request = RunRequest {
+            run_id: "test-run".into(),
+            task: EvalTask {
+                id: "task".into(),
+                family: "eval".into(),
+                title: "eval".into(),
+                prompt: "Reply with the final answer only. Do not call tools.".into(),
+                input_files: vec![],
+                acceptance: "contains mock answer".into(),
+                budget_micros: 10_000_000,
+                kind: crate::TaskKind::Main,
+            },
+            arm: crate::Arm::NoMemory,
+            repeat_index: 0,
+        };
+        let output = backend.run(request).await.unwrap();
+        assert_eq!(output.outcome, TaskOutcomeKind::Accepted);
+        assert!(output.cost_micros > 0);
+        assert!(output.tokens.total > 0);
+        assert!(output.success_basis.as_deref() == Some("test_contains"));
+        assert!(output.failure_class.is_none());
+        gateway.abort();
+    }
+}
