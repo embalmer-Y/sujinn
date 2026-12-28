@@ -1,0 +1,26 @@
+[package]
+name = "sujinn-services"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "sujinn 可选 CLI 服务：签名目录、官方源下载、校验、服务槽安装"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+ed25519-dalek = "2"
+flate2 = "1"
+futures-util = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = "0.4"
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = "3"
