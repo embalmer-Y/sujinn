@@ -11,8 +11,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +36,8 @@ pub enum ToolError {
     Unsupported(String),
     #[error("unknown tool: {0}")]
     UnknownTool(String),
+    #[error("tool unavailable: {0}")]
+    Unavailable(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -115,6 +118,76 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         description: "在 staging 内写入 Markdown/文本文件",
         approval: ApprovalPolicy::WhenOverwriting,
     },
+    ToolSpec {
+        id: "csv.read",
+        description: "读取 staging 内的 UTF-8 CSV，返回表头和行",
+        approval: ApprovalPolicy::Never,
+    },
+    ToolSpec {
+        id: "csv.write",
+        description: "在 staging 内写入 CSV",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
+    ToolSpec {
+        id: "xlsx.read",
+        description: "读取 staging 内的 XLSX 表",
+        approval: ApprovalPolicy::Never,
+    },
+    ToolSpec {
+        id: "xlsx.write",
+        description: "在 staging 内写入 XLSX 表",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
+    ToolSpec {
+        id: "docx.read",
+        description: "读取 staging 内的 DOCX 段落和表格",
+        approval: ApprovalPolicy::Never,
+    },
+    ToolSpec {
+        id: "docx.write",
+        description: "在 staging 内写入 DOCX 段落和表格",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
+    ToolSpec {
+        id: "pptx.read",
+        description: "读取 staging 内的 PPTX 幻灯片文本",
+        approval: ApprovalPolicy::Never,
+    },
+    ToolSpec {
+        id: "pptx.write",
+        description: "在 staging 内写入简单 PPTX 幻灯片",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
+    ToolSpec {
+        id: "pdf.read",
+        description: "读取 staging 内 PDF 的页数与文本",
+        approval: ApprovalPolicy::Never,
+    },
+    ToolSpec {
+        id: "pdf.merge",
+        description: "合并 staging 内多个 PDF",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
+    ToolSpec {
+        id: "pdf.render",
+        description: "把 staging 内 PDF 渲染为 PNG/JPG",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
+];
+
+/// 需要 Python 文档工具运行时的工具 id。
+pub const PYTHON_TOOL_IDS: &[&str] = &[
+    "csv.read",
+    "csv.write",
+    "xlsx.read",
+    "xlsx.write",
+    "docx.read",
+    "docx.write",
+    "pptx.read",
+    "pptx.write",
+    "pdf.read",
+    "pdf.merge",
+    "pdf.render",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +218,7 @@ impl Default for ToolLimits {
 pub struct Toolbox {
     root: PathBuf,
     limits: ToolLimits,
+    python: Option<PythonRunner>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,6 +254,118 @@ fn root_path() -> String {
     ".".to_string()
 }
 
+#[derive(Debug, Clone)]
+struct PythonRunner {
+    python: PathBuf,
+    script: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct PythonEnvelope {
+    ok: bool,
+    #[serde(default)]
+    result: Value,
+    #[serde(default)]
+    error: Option<PythonError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PythonError {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    message: String,
+}
+
+impl PythonRunner {
+    fn new(script: PathBuf) -> Self {
+        Self {
+            python: resolve_program("python3"),
+            script,
+        }
+    }
+
+    fn call(&self, tool: &str, root: &Path, args: Value, approved: bool) -> ToolResult<Value> {
+        let input = serde_json::to_vec(&args)?;
+        let mut command = Command::new(&self.python);
+        command
+            .arg(&self.script)
+            .arg(tool)
+            .arg(root)
+            .arg(if approved { "1" } else { "0" })
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        command
+            .env("LANG", "C.UTF-8")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        let mut child = command.spawn().map_err(|error| {
+            ToolError::Unavailable(format!("cannot start Python document tools: {error}"))
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&input)?;
+        }
+        let output = child.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let envelope: PythonEnvelope = serde_json::from_str(stdout.trim()).map_err(|error| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ToolError::Unavailable(format!(
+                "document tool returned invalid JSON ({error}); stderr: {}",
+                stderr.trim()
+            ))
+        })?;
+        if envelope.ok {
+            return Ok(envelope.result);
+        }
+        let error = envelope.error.unwrap_or(PythonError {
+            kind: "error".into(),
+            message: "document tool failed without error details".into(),
+        });
+        Err(map_python_error(&error))
+    }
+}
+
+fn map_python_error(error: &PythonError) -> ToolError {
+    match error.kind.as_str() {
+        "approval_required" => ToolError::ApprovalRequired("document tool"),
+        "invalid_input" => ToolError::InvalidInput(error.message.clone()),
+        "invalid_path" => ToolError::InvalidPath(error.message.clone()),
+        "not_found" => ToolError::NotFound(error.message.clone()),
+        "limit_exceeded" => ToolError::LimitExceeded(error.message.clone()),
+        "unsupported" => ToolError::Unsupported(error.message.clone()),
+        _ => ToolError::Unavailable(format!(
+            "{}: {}",
+            if error.kind.is_empty() {
+                "document tool error"
+            } else {
+                error.kind.as_str()
+            },
+            error.message
+        )),
+    }
+}
+
+fn resolve_program(program: &str) -> PathBuf {
+    if program.contains(std::path::MAIN_SEPARATOR) {
+        return PathBuf::from(program);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            let candidate = directory.join(program);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(program)
+}
+
 impl Toolbox {
     pub fn new(root: impl AsRef<Path>) -> ToolResult<Self> {
         let root = root.as_ref();
@@ -194,11 +380,18 @@ impl Toolbox {
         Ok(Self {
             root,
             limits: ToolLimits::default(),
+            python: None,
         })
     }
 
     pub fn with_limits(mut self, limits: ToolLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// 配置 Python 文档工具脚本；未配置时文档工具返回不可用。
+    pub fn with_python_tools(mut self, script: impl Into<PathBuf>) -> Self {
+        self.python = Some(PythonRunner::new(script.into()));
         self
     }
 
@@ -251,6 +444,14 @@ impl Toolbox {
             "markdown.write" => {
                 let args: WriteArgs = serde_json::from_value(args)?;
                 self.write(&args.path, args.content.as_bytes(), approved)
+            }
+            other if PYTHON_TOOL_IDS.contains(&other) => {
+                let runner = self.python.as_ref().ok_or_else(|| {
+                    ToolError::Unavailable(format!(
+                        "{other} requires the Python document tools runtime"
+                    ))
+                })?;
+                runner.call(other, &self.root, args, approved)
             }
             other => Err(ToolError::UnknownTool(other.to_string())),
         }
@@ -878,5 +1079,179 @@ mod tests {
         let toolbox = tools(dir.path());
         let error = toolbox.call("shell", json!({}), false).unwrap_err();
         assert!(matches!(error, ToolError::UnknownTool(_)));
+    }
+
+    fn python_tools(root: &Path) -> Toolbox {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/python/doc_tools.py");
+        Toolbox::new(root).unwrap().with_python_tools(script)
+    }
+
+    fn create_blank_pdf(root: &Path, name: &str, pages: usize) {
+        let script = r#"
+import sys
+from pypdf import PdfWriter
+writer = PdfWriter()
+for _ in range(int(sys.argv[2])):
+    writer.add_blank_page(width=200, height=200)
+with open(sys.argv[1], "wb") as handle:
+    writer.write(handle)
+"#;
+        let status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(root.join(name))
+            .arg(pages.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn csv_tools_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbox = python_tools(dir.path());
+        let written = toolbox
+            .call(
+                "csv.write",
+                json!({
+                    "path": "orders.csv",
+                    "header": ["name", "amount"],
+                    "rows": [["A", 1], ["B", 2]]
+                }),
+                false,
+            )
+            .unwrap();
+        assert_eq!(written["rows"], 2);
+
+        let read = toolbox
+            .call("csv.read", json!({"path": "orders.csv"}), false)
+            .unwrap();
+        assert_eq!(read["header"], json!(["name", "amount"]));
+        assert_eq!(read["rows"], json!([["A", "1"], ["B", "2"]]));
+    }
+
+    #[test]
+    fn xlsx_tools_roundtrip_and_require_overwrite_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbox = python_tools(dir.path());
+        let args = json!({
+            "path": "book.xlsx",
+            "sheets": [{
+                "name": "Data",
+                "rows": [["name", "amount"], ["A", 1], ["B", 2]]
+            }]
+        });
+        toolbox.call("xlsx.write", args.clone(), false).unwrap();
+        let read = toolbox
+            .call(
+                "xlsx.read",
+                json!({"path": "book.xlsx", "sheet": "Data"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(read["sheets"][0]["name"], "Data");
+        assert_eq!(read["sheets"][0]["rows"][1][1], 1);
+
+        let error = toolbox.call("xlsx.write", args, false).unwrap_err();
+        assert!(matches!(error, ToolError::ApprovalRequired(_)));
+    }
+
+    #[test]
+    fn docx_and_pptx_tools_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbox = python_tools(dir.path());
+        toolbox
+            .call(
+                "docx.write",
+                json!({
+                    "path": "note.docx",
+                    "title": "标题",
+                    "paragraphs": ["第一段"],
+                    "tables": [[["A", "B"], ["1", "2"]]]
+                }),
+                false,
+            )
+            .unwrap();
+        let docx = toolbox
+            .call("docx.read", json!({"path": "note.docx"}), false)
+            .unwrap();
+        assert!(
+            docx["paragraphs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|text| text == "第一段")
+        );
+        assert_eq!(docx["tables"][0][1][0], "1");
+
+        toolbox
+            .call(
+                "pptx.write",
+                json!({
+                    "path": "deck.pptx",
+                    "slides": [{"title": "标题", "bullets": ["一", "二"]}]
+                }),
+                false,
+            )
+            .unwrap();
+        let pptx = toolbox
+            .call("pptx.read", json!({"path": "deck.pptx"}), false)
+            .unwrap();
+        assert_eq!(pptx["slide_count"], 1);
+        let texts = pptx["slides"][0]["texts"].as_array().unwrap();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.as_str().unwrap_or("").contains("一"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.as_str().unwrap_or("").contains("二"))
+        );
+    }
+
+    #[test]
+    fn pdf_read_merge_and_render() {
+        let dir = tempfile::tempdir().unwrap();
+        create_blank_pdf(dir.path(), "a.pdf", 2);
+        create_blank_pdf(dir.path(), "b.pdf", 1);
+        let toolbox = python_tools(dir.path());
+
+        let read = toolbox
+            .call("pdf.read", json!({"path": "a.pdf"}), false)
+            .unwrap();
+        assert_eq!(read["page_count"], 2);
+
+        let merged = toolbox
+            .call(
+                "pdf.merge",
+                json!({"inputs": ["a.pdf", "b.pdf"], "output": "merged.pdf"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(merged["page_count"], 3);
+
+        let rendered = toolbox
+            .call(
+                "pdf.render",
+                json!({"path": "a.pdf", "output_dir": "pages"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(rendered["page_count"], 2);
+        assert_eq!(rendered["files"].as_array().unwrap().len(), 2);
+        assert!(dir.path().join("pages/page-0001.png").is_file());
+    }
+
+    #[test]
+    fn python_tools_are_unavailable_without_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbox = tools(dir.path());
+        let error = toolbox
+            .call("csv.read", json!({"path": "orders.csv"}), false)
+            .unwrap_err();
+        assert!(matches!(error, ToolError::Unavailable(_)));
     }
 }

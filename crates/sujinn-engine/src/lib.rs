@@ -10,4 +10,6 @@ pub use template::{
     AcceptanceSpec, BudgetSpec, InputSlot, InputSlotKind, Template, TemplateRegistry, TemplateStep,
     UiCopy,
 };
-pub use tools::{ApprovalPolicy, TOOL_SPECS, ToolError, ToolLimits, ToolSpec, Toolbox};
+pub use tools::{
+    ApprovalPolicy, PYTHON_TOOL_IDS, TOOL_SPECS, ToolError, ToolLimits, ToolSpec, Toolbox,
+};

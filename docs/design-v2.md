@@ -354,7 +354,7 @@ sujinn/
     sujinn-eval/         评测 runner/report
     sujinn-cli/          开发/运维/评测 CLI
   apps/android/          Kotlin/Compose
-  runtime/               rootfs 构建、tawcroot 集成、版本槽
+  runtime/               rootfs 构建、tawcroot 集成、版本槽、Python 文档工具与依赖
   cloud/                 Rust 控制面/模型网关
   services/              可选 CLI 服务目录清单、适配器配置、许可证链接（禁止第三方 CLI 代码/二进制）
   templates/             5 类任务模板 JSON（输入槽/步骤/工具 allowlist/验收/预算/UI）

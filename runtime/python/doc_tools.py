@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""sujinn R0 document tools.
+
+Invoked by the Rust Toolbox with:
+    python3 doc_tools.py <tool> <task-root> <approved:0|1>
+and a JSON argument object on stdin.
+
+All paths are relative to the task root. The script rejects absolute paths,
+`..`, symlinks, excessive depth, and undocumented tools. It prints one JSON
+envelope: {"ok": true, "result": ...} or {"ok": false, "error": {...}}.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import sys
+from pathlib import Path
+
+MAX_DEPTH = 32
+MAX_CSV_ROWS = 5000
+MAX_XLSX_ROWS = 5000
+
+
+class ToolFailure(Exception):
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+def fail(kind: str, message: str) -> None:
+    raise ToolFailure(kind, message)
+
+
+def jsonable(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def require_str(args: dict, key: str) -> str:
+    value = args.get(key)
+    if not isinstance(value, str) or not value.strip():
+        fail("invalid_input", f"{key} must be a non-empty string")
+    return value
+
+
+def safe_path(root: Path, raw, *, must_exist: bool = False) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        fail("invalid_path", "path must not be empty")
+    path = Path(raw)
+    if path.is_absolute():
+        fail("invalid_path", f"absolute path is not allowed: {raw}")
+    parts = []
+    for part in path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            fail("invalid_path", f"path escapes task workspace: {raw}")
+        parts.append(part)
+    if len(parts) > MAX_DEPTH:
+        fail("limit_exceeded", f"path depth exceeds {MAX_DEPTH}")
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            fail("invalid_path", f"symlink is not allowed: {raw}")
+    if must_exist and not current.exists():
+        fail("not_found", f"file not found: {raw}")
+    return current
+
+
+def ensure_parent(root: Path, path: Path) -> None:
+    if path == root:
+        return
+    parent = path.parent
+    if parent == root:
+        return
+    current = root
+    for part in parent.relative_to(root).parts:
+        current = current / part
+        if current.is_symlink():
+            fail("invalid_path", f"symlink is not allowed: {part}")
+        if current.exists():
+            if not current.is_dir():
+                fail("invalid_input", f"parent is not a directory: {part}")
+        else:
+            current.mkdir()
+
+
+def ensure_dir(root: Path, path: Path) -> None:
+    if path.exists():
+        if path.is_symlink():
+            fail("invalid_path", "symlink is not allowed")
+        if not path.is_dir():
+            fail("invalid_input", "output_dir is not a directory")
+        return
+    ensure_parent(root, path)
+    path.mkdir()
+
+
+def require_file(path: Path, raw: str) -> None:
+    if not path.exists():
+        fail("not_found", f"file not found: {raw}")
+    if path.is_symlink():
+        fail("invalid_path", f"symlink is not allowed: {raw}")
+    if not path.is_file():
+        fail("unsupported", f"not a regular file: {raw}")
+
+
+def check_overwrite(path: Path, approved: bool, tool: str) -> None:
+    if path.is_symlink():
+        fail("invalid_path", f"symlink is not allowed: {path.name}")
+    if path.exists():
+        if path.is_dir():
+            fail("invalid_input", f"target is a directory: {path.name}")
+        if not approved:
+            fail("approval_required", f"{tool} would overwrite {path.name}")
+
+
+def normalize_rows(raw_rows) -> list[list]:
+    if not isinstance(raw_rows, list):
+        fail("invalid_input", "rows must be a list of lists")
+    rows = []
+    for row in raw_rows:
+        if not isinstance(row, list):
+            fail("invalid_input", "each row must be a list")
+        rows.append(
+            [cell if cell is None or isinstance(cell, (str, int, float, bool)) else str(cell) for cell in row]
+        )
+    return rows
+
+
+def csv_read(args: dict, root: Path, approved: bool):
+    raw = require_str(args, "path")
+    path = safe_path(root, raw, must_exist=True)
+    require_file(path, raw)
+    has_header = bool(args.get("has_header", True))
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle)
+            header = [str(cell) for cell in next(reader, [])] if has_header else []
+            rows: list[list[str]] = []
+            truncated = False
+            for row in reader:
+                if len(rows) >= MAX_CSV_ROWS:
+                    truncated = True
+                    break
+                rows.append([str(cell) for cell in row])
+    except UnicodeDecodeError:
+        fail("unsupported", "CSV is not UTF-8")
+    return {
+        "path": raw,
+        "has_header": has_header,
+        "header": header,
+        "rows": rows,
+        "row_count": len(rows),
+        "truncated": truncated,
+    }
+
+
+def csv_write(args: dict, root: Path, approved: bool):
+    path = safe_path(root, require_str(args, "path"))
+    check_overwrite(path, approved, "csv.write")
+    rows = normalize_rows(args.get("rows", []))
+    header = args.get("header")
+    header = normalize_rows([header])[0] if header is not None else None
+    ensure_parent(root, path)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        if header is not None:
+            writer.writerow(header)
+        writer.writerows(rows)
+    return {
+        "path": args["path"],
+        "rows": len(rows),
+        "bytes": path.stat().st_size,
+    }
+
+
+def xlsx_read(args: dict, root: Path, approved: bool):
+    from openpyxl import load_workbook
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw, must_exist=True)
+    require_file(path, raw)
+    workbook = load_workbook(filename=str(path), read_only=True, data_only=True)
+    try:
+        requested = args.get("sheet")
+        if requested is not None and requested not in workbook.sheetnames:
+            fail("not_found", f"sheet not found: {requested}")
+        names = [requested] if requested is not None else list(workbook.sheetnames)
+        sheets = []
+        for name in names:
+            worksheet = workbook[name]
+            rows = []
+            truncated = False
+            for row in worksheet.iter_rows(values_only=True):
+                if len(rows) >= MAX_XLSX_ROWS:
+                    truncated = True
+                    break
+                rows.append([jsonable(value) for value in row])
+            sheets.append({"name": name, "rows": rows, "truncated": truncated})
+        return {
+            "path": raw,
+            "sheet_count": len(workbook.sheetnames),
+            "sheets": sheets,
+        }
+    finally:
+        workbook.close()
+
+
+def xlsx_write(args: dict, root: Path, approved: bool):
+    from openpyxl import Workbook
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw)
+    check_overwrite(path, approved, "xlsx.write")
+    specs = args.get("sheets")
+    if not isinstance(specs, list) or not specs:
+        fail("invalid_input", "sheets must be a non-empty list")
+    ensure_parent(root, path)
+    workbook = Workbook()
+    for index, spec in enumerate(specs):
+        if not isinstance(spec, dict):
+            fail("invalid_input", "each sheet must be an object")
+        name = spec.get("name") or f"Sheet{index + 1}"
+        rows = normalize_rows(spec.get("rows", []))
+        worksheet = workbook.active if index == 0 else workbook.create_sheet()
+        worksheet.title = str(name)
+        for row in rows:
+            worksheet.append(row)
+    workbook.save(str(path))
+    workbook.close()
+    return {"path": raw, "sheets": len(specs)}
+
+
+def docx_read(args: dict, root: Path, approved: bool):
+    from docx import Document
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw, must_exist=True)
+    require_file(path, raw)
+    document = Document(str(path))
+    paragraphs = [paragraph.text for paragraph in document.paragraphs]
+    tables = [
+        [[cell.text for cell in row.cells] for row in table.rows]
+        for table in document.tables
+    ]
+    return {
+        "path": raw,
+        "paragraphs": paragraphs,
+        "paragraph_count": len(paragraphs),
+        "tables": tables,
+    }
+
+
+def docx_write(args: dict, root: Path, approved: bool):
+    from docx import Document
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw)
+    check_overwrite(path, approved, "docx.write")
+    ensure_parent(root, path)
+    document = Document()
+    title = args.get("title")
+    if isinstance(title, str) and title.strip():
+        document.add_heading(title, level=1)
+    paragraphs = args.get("paragraphs", [])
+    if not isinstance(paragraphs, list):
+        fail("invalid_input", "paragraphs must be a list")
+    for paragraph in paragraphs:
+        document.add_paragraph(str(paragraph))
+    tables = args.get("tables", [])
+    if not isinstance(tables, list):
+        fail("invalid_input", "tables must be a list")
+    for table_spec in tables:
+        table_rows = normalize_rows(table_spec)
+        if not table_rows:
+            continue
+        columns = max(len(row) for row in table_rows)
+        if columns == 0:
+            continue
+        table = document.add_table(rows=len(table_rows), cols=columns)
+        for row_index, row in enumerate(table_rows):
+            for column_index, value in enumerate(row):
+                table.cell(row_index, column_index).text = str(value)
+    document.save(str(path))
+    return {
+        "path": raw,
+        "paragraphs": len(paragraphs),
+        "tables": len(tables),
+    }
+
+
+def pptx_read(args: dict, root: Path, approved: bool):
+    from pptx import Presentation
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw, must_exist=True)
+    require_file(path, raw)
+    presentation = Presentation(str(path))
+    slides = []
+    for index, slide in enumerate(presentation.slides, start=1):
+        texts = []
+        for shape in slide.shapes:
+            if getattr(shape, "has_text_frame", False):
+                texts.append(shape.text_frame.text)
+        slides.append({"index": index, "texts": texts})
+    return {
+        "path": raw,
+        "slide_count": len(presentation.slides),
+        "slides": slides,
+    }
+
+
+def pptx_write(args: dict, root: Path, approved: bool):
+    from pptx import Presentation
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw)
+    check_overwrite(path, approved, "pptx.write")
+    specs = args.get("slides")
+    if not isinstance(specs, list) or not specs:
+        fail("invalid_input", "slides must be a non-empty list")
+    ensure_parent(root, path)
+    presentation = Presentation()
+    layout = presentation.slide_layouts[1]
+    for spec in specs:
+        if not isinstance(spec, dict):
+            fail("invalid_input", "each slide must be an object")
+        slide = presentation.slides.add_slide(layout)
+        title = spec.get("title", "")
+        if slide.shapes.title is not None:
+            slide.shapes.title.text = str(title)
+        bullets = spec.get("bullets", [])
+        if not isinstance(bullets, list):
+            fail("invalid_input", "bullets must be a list")
+        body = slide.placeholders[1]
+        text_frame = body.text_frame
+        text_frame.text = str(bullets[0]) if bullets else ""
+        for bullet in bullets[1:]:
+            text_frame.add_paragraph().text = str(bullet)
+    presentation.save(str(path))
+    return {"path": raw, "slides": len(specs)}
+
+
+def pdf_read(args: dict, root: Path, approved: bool):
+    from pypdf import PdfReader
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw, must_exist=True)
+    require_file(path, raw)
+    reader = PdfReader(str(path))
+    if reader.is_encrypted:
+        fail("unsupported", "encrypted PDF is not supported")
+    pages = []
+    for index, page in enumerate(reader.pages, start=1):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        pages.append({"index": index, "text": text})
+    return {"path": raw, "page_count": len(reader.pages), "pages": pages}
+
+
+def pdf_merge(args: dict, root: Path, approved: bool):
+    from pypdf import PdfReader, PdfWriter
+
+    inputs = args.get("inputs")
+    if not isinstance(inputs, list) or not inputs:
+        fail("invalid_input", "inputs must be a non-empty list")
+    input_paths = []
+    for raw in inputs:
+        path = safe_path(root, raw, must_exist=True)
+        require_file(path, raw)
+        input_paths.append(path)
+    output = safe_path(root, require_str(args, "output"))
+    check_overwrite(output, approved, "pdf.merge")
+    for input_path in input_paths:
+        if output.exists() and os.path.samefile(output, input_path):
+            fail("invalid_input", "output must differ from inputs")
+    ensure_parent(root, output)
+    writer = PdfWriter()
+    for input_path in input_paths:
+        reader = PdfReader(str(input_path))
+        if reader.is_encrypted:
+            fail("unsupported", "encrypted PDF is not supported")
+        for page in reader.pages:
+            writer.add_page(page)
+    writer.write(str(output))
+    return {
+        "output": args["output"],
+        "input_count": len(input_paths),
+        "page_count": len(writer.pages),
+    }
+
+
+def pdf_render(args: dict, root: Path, approved: bool):
+    import pypdfium2 as pdfium
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw, must_exist=True)
+    require_file(path, raw)
+    output_dir = safe_path(root, require_str(args, "output_dir"))
+    if output_dir.exists():
+        if output_dir.is_symlink():
+            fail("invalid_path", "output_dir is a symlink")
+        if not output_dir.is_dir():
+            fail("invalid_input", "output_dir is not a directory")
+    else:
+        ensure_dir(root, output_dir)
+    fmt = str(args.get("format", "png")).lower()
+    if fmt == "jpeg":
+        fmt = "jpg"
+    if fmt not in ("png", "jpg"):
+        fail("invalid_input", "format must be png or jpg")
+    scale = float(args.get("scale", 2.0))
+    if not 0.1 <= scale <= 10.0:
+        fail("invalid_input", "scale must be between 0.1 and 10")
+
+    document = pdfium.PdfDocument(str(path))
+    try:
+        page_count = len(document)
+        targets = [
+            output_dir / f"page-{index:04d}.{fmt}" for index in range(1, page_count + 1)
+        ]
+        for target in targets:
+            if target.is_symlink():
+                fail("invalid_path", f"symlink is not allowed: {target.name}")
+            if target.exists() and not approved:
+                fail("approval_required", f"pdf.render would overwrite {target.name}")
+        files = []
+        for index, target in enumerate(targets):
+            page = document[index]
+            bitmap = page.render(scale=scale)
+            image = bitmap.to_pil()
+            if fmt == "jpg":
+                image = image.convert("RGB")
+            image.save(str(target), format="JPEG" if fmt == "jpg" else "PNG")
+            bitmap.close()
+            page.close()
+            files.append(str(target.relative_to(root)))
+        return {
+            "path": raw,
+            "output_dir": args["output_dir"],
+            "page_count": page_count,
+            "files": files,
+        }
+    finally:
+        document.close()
+
+
+TOOLS = {
+    "csv.read": csv_read,
+    "csv.write": csv_write,
+    "xlsx.read": xlsx_read,
+    "xlsx.write": xlsx_write,
+    "docx.read": docx_read,
+    "docx.write": docx_write,
+    "pptx.read": pptx_read,
+    "pptx.write": pptx_write,
+    "pdf.read": pdf_read,
+    "pdf.merge": pdf_merge,
+    "pdf.render": pdf_render,
+}
+
+
+def emit_error(kind: str, message: str) -> None:
+    print(
+        json.dumps(
+            {"ok": False, "error": {"kind": kind, "message": message}},
+            ensure_ascii=False,
+        )
+    )
+
+
+def main() -> int:
+    if len(sys.argv) != 4:
+        emit_error("invalid_input", "usage: doc_tools.py TOOL ROOT APPROVED")
+        return 2
+    tool = sys.argv[1]
+    root = Path(sys.argv[2]).resolve()
+    approved = sys.argv[3] in ("1", "true", "True")
+    if not root.is_dir():
+        emit_error("invalid_path", f"root is not a directory: {root}")
+        return 2
+    try:
+        raw = sys.stdin.read()
+        args = json.loads(raw) if raw.strip() else {}
+        if not isinstance(args, dict):
+            fail("invalid_input", "arguments must be an object")
+        handler = TOOLS.get(tool)
+        if handler is None:
+            fail("unsupported", f"unknown document tool: {tool}")
+        result = handler(args, root, approved)
+    except ToolFailure as exc:
+        emit_error(exc.kind, exc.message)
+        return 1
+    except Exception as exc:  # dependency/parse failure should still be a JSON error
+        emit_error("error", f"{type(exc).__name__}: {exc}")
+        return 1
+    print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
