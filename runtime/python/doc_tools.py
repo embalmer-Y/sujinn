@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 MAX_DEPTH = 32
@@ -27,6 +28,9 @@ MAX_OCR_PIXELS = 50_000_000
 MAX_OCR_SIDE = 12_000
 MAX_OCR_BYTES = 50 * 1024 * 1024
 OCR_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+MAX_ARCHIVE_ENTRIES = 5000
+MAX_ARCHIVE_MEMBER_BYTES = 200 * 1024 * 1024
+MAX_ARCHIVE_TOTAL_BYTES = 500 * 1024 * 1024
 
 
 class ToolFailure(Exception):
@@ -727,6 +731,82 @@ def ocr_rapid(args: dict, root: Path, approved: bool) -> dict:
     }
 
 
+def archive_create(args: dict, root: Path, approved: bool) -> dict:
+    """Create a zip inside staging from selected files/directories."""
+    raw_output = require_str(args, "path")
+    output = safe_path(root, raw_output)
+    if output.suffix.lower() != ".zip":
+        fail("unsupported", "archive.create output must end with .zip")
+    check_overwrite(output, approved, "archive.create")
+    raw_files = args.get("files", [])
+    raw_directories = args.get("directories", [])
+    if not isinstance(raw_files, list) or any(not isinstance(item, str) for item in raw_files):
+        fail("invalid_input", "files must be a list of paths")
+    if not isinstance(raw_directories, list) or any(
+        not isinstance(item, str) for item in raw_directories
+    ):
+        fail("invalid_input", "directories must be a list of paths")
+    if not raw_files and not raw_directories:
+        fail("invalid_input", "archive.create needs files or directories")
+
+    output_resolved = output.resolve()
+    entries: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+    total_bytes = 0
+
+    def add(source: Path, raw: str) -> None:
+        nonlocal total_bytes
+        require_file(source, raw)
+        if source.resolve() == output_resolved:
+            return
+        if len(entries) >= MAX_ARCHIVE_ENTRIES:
+            fail("limit_exceeded", f"archive has more than {MAX_ARCHIVE_ENTRIES} files")
+        size = source.stat().st_size
+        if size > MAX_ARCHIVE_MEMBER_BYTES:
+            fail("limit_exceeded", f"archive member is too large: {raw}")
+        total_bytes += size
+        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES:
+            fail("limit_exceeded", "archive uncompressed size limit exceeded")
+        arcname = source.relative_to(root).as_posix()
+        if arcname in seen:
+            return
+        seen.add(arcname)
+        entries.append((source, arcname))
+
+    for raw in raw_files:
+        add(safe_path(root, raw, must_exist=True), raw)
+    for raw in raw_directories:
+        directory = safe_path(root, raw, must_exist=True)
+        if directory.is_symlink():
+            fail("invalid_path", f"symlink is not allowed: {raw}")
+        if not directory.is_dir():
+            fail("invalid_input", f"not a directory: {raw}")
+        stack = [directory]
+        while stack:
+            current = stack.pop()
+            for child in sorted(current.iterdir(), key=lambda item: item.name):
+                if child.is_symlink():
+                    fail("invalid_path", f"symlink is not allowed: {child}")
+                if child.is_dir():
+                    stack.append(child)
+                elif child.is_file():
+                    add(child, str(child.relative_to(root)))
+                else:
+                    fail("unsupported", f"unsupported archive entry: {child}")
+    if not entries:
+        fail("invalid_input", "archive.create found no files to add")
+
+    ensure_parent(root, output)
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for source, arcname in entries:
+            archive.write(source, arcname)
+    return {
+        "path": raw_output,
+        "entries": len(entries),
+        "bytes": output.stat().st_size,
+    }
+
+
 TOOLS = {
     "csv.read": csv_read,
     "csv.write": csv_write,
@@ -742,6 +822,7 @@ TOOLS = {
     "pdf.render": pdf_render,
     "document.convert": document_convert,
     "ocr.rapid": ocr_rapid,
+    "archive.create": archive_create,
 }
 
 

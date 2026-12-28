@@ -199,6 +199,11 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         description: "抓取 allowlist 主机上的 HTTPS 文本页面，返回提取后的正文",
         approval: ApprovalPolicy::Never,
     },
+    ToolSpec {
+        id: "archive.create",
+        description: "把 staging 内选定的文件/目录打成 ZIP 压缩包",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
 ];
 
 /// 需要 Python 文档工具运行时的工具 id。
@@ -217,6 +222,7 @@ pub const PYTHON_TOOL_IDS: &[&str] = &[
     "pdf.render",
     "document.convert",
     "ocr.rapid",
+    "archive.create",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1443,5 +1449,62 @@ image.save(sys.argv[1])
         assert!(text.contains("6"), "{text}");
         assert!(result["line_count"].as_u64().unwrap() >= 2);
         assert!(result["mean_confidence"].as_f64().unwrap() > 0.5);
+    }
+
+    #[test]
+    fn archive_create_bundles_files_and_requires_overwrite_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbox = python_tools(dir.path());
+        toolbox
+            .call(
+                "file.write",
+                json!({"path": "a.txt", "content": "A"}),
+                false,
+            )
+            .unwrap();
+        toolbox
+            .call(
+                "file.write",
+                json!({"path": "dir/b.txt", "content": "B"}),
+                false,
+            )
+            .unwrap();
+        let result = toolbox
+            .call(
+                "archive.create",
+                json!({
+                    "path": "bundle.zip",
+                    "files": ["a.txt"],
+                    "directories": ["dir"]
+                }),
+                false,
+            )
+            .unwrap();
+        assert_eq!(result["entries"], 2);
+        assert!(result["bytes"].as_u64().unwrap() > 0);
+
+        let script = r#"
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    print(json.dumps(sorted(archive.namelist())))
+"#;
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(dir.path().join("bundle.zip"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let names: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(names, vec!["a.txt".to_string(), "dir/b.txt".to_string()]);
+
+        let error = toolbox
+            .call(
+                "archive.create",
+                json!({"path": "bundle.zip", "files": ["a.txt"]}),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(error, ToolError::ApprovalRequired(_)));
     }
 }

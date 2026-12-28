@@ -295,4 +295,22 @@ mod tests {
         template.tool_allowlist.clear();
         assert!(template.validate().is_err());
     }
+
+    #[test]
+    fn every_template_tool_is_registered() {
+        let registry = TemplateRegistry::load_dir(builtin_dir()).unwrap();
+        let known: HashSet<&str> = crate::tools::TOOL_SPECS
+            .iter()
+            .map(|spec| spec.id)
+            .collect();
+        for template in registry.iter() {
+            for tool in &template.tool_allowlist {
+                assert!(
+                    known.contains(tool.as_str()),
+                    "template {} references unknown tool {tool}",
+                    template.id
+                );
+            }
+        }
+    }
 }

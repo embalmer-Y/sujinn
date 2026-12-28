@@ -227,6 +227,18 @@ fn web_search_schema() -> Arc<JsonObject> {
     }))
 }
 
+fn archive_create_schema() -> Arc<JsonObject> {
+    schema(json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "输出 .zip 的 staging 内相对路径"},
+            "files": {"type": "array", "items": {"type": "string"}},
+            "directories": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["path"]
+    }))
+}
+
 fn convert_schema() -> Arc<JsonObject> {
     schema(json!({
         "type": "object",
@@ -572,6 +584,18 @@ impl FixedTools {
     ) -> Result<Json<Value>, ErrorData> {
         self.call_toolbox("web.search", args).await
     }
+
+    #[tool(
+        name = "archive_create",
+        description = "创建 ZIP 压缩包。参数：{\"path\":\"bundle.zip\",\"files\":[\"a.pdf\"],\"directories\":[\"archive\"]}。",
+        input_schema = archive_create_schema()
+    )]
+    async fn archive_create(
+        &self,
+        Parameters(args): Parameters<Value>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call_toolbox("archive.create", args).await
+    }
 }
 
 #[tool_handler]
@@ -651,6 +675,7 @@ mod tests {
             "ocr_rapid",
             "web_fetch",
             "web_search",
+            "archive_create",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),
