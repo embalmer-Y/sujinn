@@ -99,6 +99,36 @@ impl ExperienceBank {
         Ok(())
     }
 
+    /// 正式 R0 使用前的经验门禁：启用的卡片至少要有 2 次已验证成功、
+    /// 有害率 <5%、来源任务和非空最近验证时间。`--allow-unverified-experience`
+    /// 仅用于管道联调。
+    pub fn validate_for_experiment(&self) -> Result<()> {
+        self.validate()?;
+        for card in self.cards.iter().filter(|card| card.enabled) {
+            if card.verified_successes < 2 {
+                bail!(
+                    "experience card {} has only {} verified successes; need at least 2",
+                    card.id,
+                    card.verified_successes
+                );
+            }
+            if card.harm_rate >= 0.05 {
+                bail!(
+                    "experience card {} harm_rate {} must be < 0.05",
+                    card.id,
+                    card.harm_rate
+                );
+            }
+            if card.source_task_ids.is_empty() {
+                bail!("experience card {} has no source tasks", card.id);
+            }
+            if card.last_verified_at.trim().is_empty() {
+                bail!("experience card {} has no last_verified_at", card.id);
+            }
+        }
+        Ok(())
+    }
+
     /// 同任务族的启用卡片，按触发词命中数降序、id 升序。
     pub fn select(
         &self,
@@ -268,5 +298,41 @@ mod tests {
         let mut bank = make_bank();
         bank.cards[0].playbook = "x".repeat(MAX_PLAYBOOK_CHARS + 1);
         assert!(bank.validate().is_err());
+    }
+
+    #[test]
+    fn experiment_bank_enforces_verified_gates() {
+        let bank = make_bank();
+        bank.validate_for_experiment().unwrap();
+
+        let mut one_success = make_bank();
+        one_success.cards[0].verified_successes = 1;
+        assert!(one_success.validate_for_experiment().is_err());
+
+        let mut harmful = make_bank();
+        harmful.cards[0].harm_rate = 0.05;
+        assert!(harmful.validate_for_experiment().is_err());
+
+        let mut no_source = make_bank();
+        no_source.cards[0].source_task_ids.clear();
+        assert!(no_source.validate_for_experiment().is_err());
+
+        let mut no_time = make_bank();
+        no_time.cards[0].last_verified_at.clear();
+        assert!(no_time.validate_for_experiment().is_err());
+
+        let mut disabled_bad = make_bank();
+        disabled_bad.cards[0].enabled = false;
+        disabled_bad.cards[0].verified_successes = 0;
+        disabled_bad.validate_for_experiment().unwrap();
+    }
+
+    #[test]
+    fn synthetic_smoke_bank_is_not_valid_for_experiments() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/experience/smoke-synthetic.json");
+        let bank = ExperienceBank::from_path(path).unwrap();
+        let error = bank.validate_for_experiment().unwrap_err();
+        assert!(error.to_string().contains("verified successes"), "{error}");
     }
 }

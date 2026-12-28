@@ -35,10 +35,17 @@ cargo run -p sujinn-eval -- validate eval/suites/dev-20.json
   --gateway-url http://127.0.0.1:8787 \
   --price-file eval/prices/<frozen>.json \
   --experience eval/experience/<candidate>.json \
+  --allow-unverified-experience \
   --arm B --provider sujinn-gateway --model sujinn-dev
 ```
 
-调完 B 后冻结经验库，再对 `r0-main.json` 做最终四臂评估。不要用 `dev-20` 的结果作为最终测试集结论。
+候选经验库未达到上线门禁时用 `--allow-unverified-experience` 调参；正式冻结库应去掉该开关，先通过 `validate-experience`。调完 B 后冻结经验库，再对 `r0-main.json` 做最终四臂评估。不要用 `dev-20` 的结果作为最终测试集结论。
+
+经验库门禁检查：
+
+```bash
+cargo run -p sujinn-eval -- validate-experience eval/experience/<frozen-bank>.json
+```
 
 执行一次评测（把任务→臂→重复串起来，DSH 通过开发网关调用模型）：
 
@@ -71,7 +78,8 @@ smoke 子集示例：
 需要 B/D 臂时追加：
 
 ```bash
-  --experience eval/experience/smoke-synthetic.json
+  --experience eval/experience/smoke-synthetic.json \
+  --allow-unverified-experience
 ```
 
 `runs.jsonl` 每次 run 追加写入并 flush；`report.json` 由 `sujinn-eval report` 同一套统计生成；`meta.json` 记录模型、网关、价格表、夹具/验收目录、经验库和完成状态。`run` 默认单并发、顺序执行，`--task/--arm/--k` 只用于 smoke 或调试，R0 正式报告不得使用过滤后的结果。
@@ -84,6 +92,8 @@ smoke 子集示例：
 - **D**：同任务族且任务提示命中卡片触发词时才注入；当前是单轮 Worker 下的相关性门控近似，不是多轮/阶段切换门控。
 
 每次 run 的 `attempts` 记录实际 worker 会话数；报告给出 `worker_attempts` 和 `retry_rate`。经验库格式见 `eval/experience/smoke-synthetic.json`。该文件是**仅用于管道测试的合成卡**，不是开发任务构建的验证经验库；正式 R0 前必须用 `dev-20` 构建并冻结真实经验库，经验集与测试集实例隔离。当前 `dev-20` 的夹具和验收已完成，但经验抽取/构建仍需真实模型运行。
+
+默认情况下，`run` 会调用 `ExperienceBank::validate_for_experiment()`：启用的卡片必须有至少 2 次已验证成功、`harm_rate < 0.05`、来源任务和非空最近验证时间；不满足时在开始运行前拒绝。`--allow-unverified-experience` 只用于 smoke 或候选库调参，不能用于正式 R0 报告。`meta.json` 会记录该开关。
 
 报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。
 

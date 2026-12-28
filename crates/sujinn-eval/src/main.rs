@@ -24,6 +24,13 @@ struct Cli {
 enum Command {
     /// 校验任务集 JSON，并打印计划运行数
     Validate { suite: PathBuf },
+    /// 校验经验库是否满足 R0 上线门禁（2 次验证成功、有害率 <5% 等）
+    ValidateExperience {
+        bank: PathBuf,
+        /// 只做结构校验，允许未达门禁的合成/候选经验库
+        #[arg(long)]
+        allow_unverified: bool,
+    },
     /// 从 runs.jsonl + suite.json 计算四臂报告
     Report { suite: PathBuf, runs: PathBuf },
     /// 用 DSH + 开发网关 + 独立验收执行四臂评测，并流式写入 runs.jsonl
@@ -64,6 +71,9 @@ struct RunArgs {
     /// B/D 臂的冻结经验库 JSON；选择了 B 或 D 臂时必须提供
     #[arg(long)]
     experience: Option<PathBuf>,
+    /// 允许使用未达到验证门禁的经验库（仅用于 smoke 联调）
+    #[arg(long)]
+    allow_unverified_experience: bool,
     /// Web allowlist 主机/域名（可重复）；省略时 Worker 的 web.search/web.fetch 不可用
     #[arg(long = "web-allow-host")]
     web_allow_hosts: Vec<String>,
@@ -197,6 +207,16 @@ async fn run(args: RunArgs) -> Result<()> {
         Some(path) => Some((path.clone(), ExperienceBank::from_path(path)?)),
         None => None,
     };
+    if let Some((path, bank)) = &experience
+        && !args.allow_unverified_experience
+    {
+        bank.validate_for_experiment().with_context(|| {
+            format!(
+                "experience bank {} is not valid for an R0 experiment; use --allow-unverified-experience only for smoke",
+                path.display()
+            )
+        })?;
+    }
     if suite
         .arms
         .iter()
@@ -214,6 +234,7 @@ async fn run(args: RunArgs) -> Result<()> {
             "name": bank.name,
             "version": bank.version,
             "cards": bank.cards.len(),
+            "allow_unverified": args.allow_unverified_experience,
         })
     });
 
@@ -447,6 +468,23 @@ async fn main() -> Result<()> {
                 suite.k,
                 suite.arms,
                 suite.planned_runs()
+            );
+        }
+        Command::ValidateExperience {
+            bank,
+            allow_unverified,
+        } => {
+            let bank = ExperienceBank::from_path(bank)?;
+            if !allow_unverified {
+                bank.validate_for_experiment()?;
+            }
+            println!(
+                "experience bank {} v{}: {} cards ({} enabled), strict={}",
+                bank.name,
+                bank.version,
+                bank.cards.len(),
+                bank.cards.iter().filter(|card| card.enabled).count(),
+                !allow_unverified
             );
         }
         Command::Report { suite, runs } => {
