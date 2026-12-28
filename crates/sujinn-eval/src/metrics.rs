@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Arm, EvalRun, EvalSuite, TaskKind};
 
+/// 任务级 bootstrap 重采样次数。固定 seed 保证报告可复现。
+pub const BOOTSTRAP_REPETITIONS: u32 = 10_000;
+pub const BOOTSTRAP_SEED: u64 = 0x5A17_E202_6122_8000;
+
 /// 单个臂的统计。金额单位为 micros；CPS 是每成功任务成本。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArmMetrics {
@@ -35,6 +39,15 @@ pub struct ArmMetrics {
     pub pass_at_1: f64,
     pub pass_pow_k: Option<f64>,
     pub failure_classes: BTreeMap<String, usize>,
+    /// 任务级 bootstrap 95% CI：success@B。
+    #[serde(default)]
+    pub success_at_budget_ci95: Option<[f64; 2]>,
+    /// 任务级 bootstrap 95% CI：CPS@B；某些重采样零成功时不报告。
+    #[serde(default)]
+    pub cps_at_budget_ci95_micros: Option<[f64; 2]>,
+    /// 预算曲线：0.5B/0.75B/B/1.25B 下的 success@B。
+    #[serde(default)]
+    pub budget_curve: BTreeMap<String, f64>,
 }
 
 impl ArmMetrics {
@@ -92,6 +105,37 @@ impl ArmMetrics {
             .filter(|group| !group.iter().any(|run| run.success_at_budget()))
             .count();
 
+        let clusters: Vec<TaskCluster> = groups
+            .values()
+            .map(|group| TaskCluster {
+                runs: group.len(),
+                successes: group.iter().filter(|run| run.success_at_budget()).count(),
+                cost_micros: group
+                    .iter()
+                    .map(|run| run.cost_micros)
+                    .fold(0u64, u64::saturating_add),
+            })
+            .collect();
+        let (success_at_budget_ci95, cps_at_budget_ci95_micros) = bootstrap_arm_ci(&clusters);
+
+        let budget_curve = [
+            ("0.5B", 0.5_f64),
+            ("0.75B", 0.75),
+            ("B", 1.0),
+            ("1.25B", 1.25),
+        ]
+        .into_iter()
+        .map(|(label, scale)| {
+            let successes = arm_runs
+                .iter()
+                .filter(|run| {
+                    run.accepted() && run.cost_micros as f64 <= run.budget_micros as f64 * scale
+                })
+                .count();
+            (label.to_string(), ratio(successes, run_count))
+        })
+        .collect();
+
         let total_cache_read = arm_runs
             .iter()
             .map(|run| u128::from(run.tokens.cache_read))
@@ -132,8 +176,84 @@ impl ArmMetrics {
             pass_at_1: ratio(accepted_runs, run_count),
             pass_pow_k,
             failure_classes: failures,
+            success_at_budget_ci95,
+            cps_at_budget_ci95_micros,
+            budget_curve,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TaskCluster {
+    runs: usize,
+    successes: usize,
+    cost_micros: u64,
+}
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn index(&mut self, length: usize) -> usize {
+        (self.next_u64() % length as u64) as usize
+    }
+
+    fn coin(&mut self) -> bool {
+        self.next_u64() & 1 == 0
+    }
+}
+
+fn bootstrap_arm_ci(clusters: &[TaskCluster]) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+    if clusters.is_empty() {
+        return (None, None);
+    }
+    let mut rng = SplitMix64::new(BOOTSTRAP_SEED);
+    let mut success_samples = Vec::with_capacity(BOOTSTRAP_REPETITIONS as usize);
+    let mut cps_samples = Vec::with_capacity(BOOTSTRAP_REPETITIONS as usize);
+    let mut all_cps_defined = true;
+    for _ in 0..BOOTSTRAP_REPETITIONS {
+        let mut runs = 0usize;
+        let mut successes = 0usize;
+        let mut cost = 0u64;
+        for _ in 0..clusters.len() {
+            let cluster = clusters[rng.index(clusters.len())];
+            runs += cluster.runs;
+            successes += cluster.successes;
+            cost = cost.saturating_add(cluster.cost_micros);
+        }
+        if runs > 0 {
+            success_samples.push(successes as f64 / runs as f64);
+        }
+        if successes > 0 {
+            cps_samples.push(cost as f64 / successes as f64);
+        } else {
+            all_cps_defined = false;
+        }
+    }
+    let success_ci = percentile_f64(&mut success_samples, 0.025)
+        .zip(percentile_f64(&mut success_samples, 0.975))
+        .map(|(low, high)| [low, high]);
+    let cps_ci = all_cps_defined
+        .then(|| {
+            percentile_f64(&mut cps_samples, 0.025)
+                .zip(percentile_f64(&mut cps_samples, 0.975))
+                .map(|(low, high)| [low, high])
+        })
+        .flatten();
+    (success_ci, cps_ci)
 }
 
 fn ratio(numerator: usize, denominator: usize) -> f64 {
@@ -165,6 +285,33 @@ fn percentile(values: &[u64], p: f64) -> Option<u64> {
     Some(sorted[rank])
 }
 
+/// 最近秩百分位（浮点）；空集合返回 None。
+fn percentile_f64(values: &mut [f64], p: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let rank = ((p * values.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(values.len() - 1);
+    Some(values[rank])
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairedComparison {
+    pub left: Arm,
+    pub right: Arm,
+    pub metric: String,
+    pub tasks: usize,
+    pub left_mean: Option<f64>,
+    pub right_mean: Option<f64>,
+    /// left - right，按任务先聚合再平均。
+    pub difference: Option<f64>,
+    pub ci95: Option<[f64; 2]>,
+    /// 任务级符号翻转置换检验的双侧 p 值。
+    pub permutation_p_value: Option<f64>,
+}
+
 /// 报告；主集和边界集分开列出。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalReport {
@@ -175,6 +322,11 @@ pub struct EvalReport {
     pub all_arms: Vec<ArmMetrics>,
     pub main_arms: Vec<ArmMetrics>,
     pub boundary_arms: Vec<ArmMetrics>,
+    pub comparisons: Vec<PairedComparison>,
+    pub main_comparisons: Vec<PairedComparison>,
+    pub boundary_comparisons: Vec<PairedComparison>,
+    pub bootstrap_repetitions: u32,
+    pub bootstrap_seed: u64,
 }
 
 /// 校验 suite 与 runs 的归属关系，然后按 suite.arms 计算各臂指标。
@@ -228,7 +380,106 @@ pub fn evaluate(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
         all_arms: metrics(runs),
         main_arms: metrics(&main_runs),
         boundary_arms: metrics(&boundary_runs),
+        comparisons: comparisons(suite, runs),
+        main_comparisons: comparisons(suite, &main_runs),
+        boundary_comparisons: comparisons(suite, &boundary_runs),
+        bootstrap_repetitions: BOOTSTRAP_REPETITIONS,
+        bootstrap_seed: BOOTSTRAP_SEED,
     })
+}
+
+fn task_success_rates(runs: &[EvalRun], arm: Arm) -> BTreeMap<String, f64> {
+    let mut sums: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for run in runs.iter().filter(|run| run.arm == arm) {
+        let entry = sums.entry(run.task_id.clone()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += usize::from(run.success_at_budget());
+    }
+    sums.into_iter()
+        .map(|(task, (runs, successes))| {
+            (
+                task,
+                if runs == 0 {
+                    0.0
+                } else {
+                    successes as f64 / runs as f64
+                },
+            )
+        })
+        .collect()
+}
+
+fn comparisons(suite: &EvalSuite, runs: &[EvalRun]) -> Vec<PairedComparison> {
+    let rates: Vec<(Arm, BTreeMap<String, f64>)> = suite
+        .arms
+        .iter()
+        .map(|arm| (*arm, task_success_rates(runs, *arm)))
+        .collect();
+    let mut output = Vec::new();
+    for left_index in 0..rates.len() {
+        for right_index in left_index + 1..rates.len() {
+            let (left_arm, left_rates) = &rates[left_index];
+            let (right_arm, right_rates) = &rates[right_index];
+            let mut diffs = Vec::new();
+            let mut left_sum = 0.0;
+            let mut right_sum = 0.0;
+            for (task, left) in left_rates {
+                if let Some(right) = right_rates.get(task) {
+                    left_sum += left;
+                    right_sum += right;
+                    diffs.push(left - right);
+                }
+            }
+            let task_count = diffs.len();
+            let (left_mean, right_mean, difference, ci95, p_value) = if task_count == 0 {
+                (None, None, None, None, None)
+            } else {
+                let left_mean = Some(left_sum / task_count as f64);
+                let right_mean = Some(right_sum / task_count as f64);
+                let observed = diffs.iter().sum::<f64>() / task_count as f64;
+                let difference = Some(observed);
+                let mut rng = SplitMix64::new(
+                    BOOTSTRAP_SEED ^ ((left_index as u64) << 32) ^ right_index as u64,
+                );
+                let mut samples = Vec::with_capacity(BOOTSTRAP_REPETITIONS as usize);
+                for _ in 0..BOOTSTRAP_REPETITIONS {
+                    let mut sum = 0.0;
+                    for _ in 0..task_count {
+                        sum += diffs[rng.index(task_count)];
+                    }
+                    samples.push(sum / task_count as f64);
+                }
+                let ci95 = percentile_f64(&mut samples, 0.025)
+                    .zip(percentile_f64(&mut samples, 0.975))
+                    .map(|(low, high)| [low, high]);
+                let mut extreme = 0u32;
+                for _ in 0..BOOTSTRAP_REPETITIONS {
+                    let mut sum = 0.0;
+                    for diff in &diffs {
+                        sum += if rng.coin() { *diff } else { -*diff };
+                    }
+                    if (sum / task_count as f64).abs() + 1e-12 >= observed.abs() {
+                        extreme += 1;
+                    }
+                }
+                let p_value =
+                    Some((f64::from(extreme) + 1.0) / (f64::from(BOOTSTRAP_REPETITIONS) + 1.0));
+                (left_mean, right_mean, difference, ci95, p_value)
+            };
+            output.push(PairedComparison {
+                left: *left_arm,
+                right: *right_arm,
+                metric: "success_at_budget".into(),
+                tasks: task_count,
+                left_mean,
+                right_mean,
+                difference,
+                ci95,
+                permutation_p_value: p_value,
+            });
+        }
+    }
+    output
 }
 
 #[cfg(test)]
@@ -296,6 +547,10 @@ mod tests {
         assert_eq!(metrics.zero_success_tasks, 1);
         assert_eq!(metrics.cache_hit_rate, Some(0.1));
         assert_eq!(metrics.failure_classes.get("test_failed"), Some(&1));
+        assert_eq!(metrics.budget_curve.get("0.5B"), Some(&0.5));
+        assert_eq!(metrics.budget_curve.get("1.25B"), Some(&0.75));
+        let ci = metrics.success_at_budget_ci95.unwrap();
+        assert!(ci[0] <= 0.5 && 0.5 <= ci[1], "{ci:?}");
     }
 
     #[test]
@@ -329,6 +584,39 @@ mod tests {
             .find(|metrics| metrics.arm == Arm::Experience)
             .unwrap();
         assert_eq!(boundary.successes_at_budget, 2);
+    }
+
+    #[test]
+    fn paired_comparison_uses_task_clusters() {
+        let suite = suite();
+        let runs = vec![
+            run("t1", Arm::NoMemory, 0, true, 100),
+            run("t1", Arm::NoMemory, 1, true, 100),
+            run("t2", Arm::NoMemory, 0, true, 100),
+            run("t2", Arm::NoMemory, 1, true, 100),
+            run("t1", Arm::Experience, 0, true, 100),
+            run("t1", Arm::Experience, 1, false, 100),
+            run("t2", Arm::Experience, 0, true, 100),
+            run("t2", Arm::Experience, 1, false, 100),
+        ];
+        let report = evaluate(&suite, &runs).unwrap();
+        let comparison = report
+            .comparisons
+            .iter()
+            .find(|comparison| {
+                comparison.left == Arm::NoMemory && comparison.right == Arm::Experience
+            })
+            .unwrap();
+        assert_eq!(comparison.tasks, 2);
+        assert_eq!(comparison.left_mean, Some(1.0));
+        assert_eq!(comparison.right_mean, Some(0.5));
+        assert_eq!(comparison.difference, Some(0.5));
+        assert_eq!(comparison.ci95, Some([0.5, 0.5]));
+        let p = comparison.permutation_p_value.unwrap();
+        assert!((0.0..=1.0).contains(&p), "p={p}");
+        // Same inputs + fixed seed must produce the same report.
+        assert_eq!(report, evaluate(&suite, &runs).unwrap());
+        assert_eq!(report.bootstrap_repetitions, BOOTSTRAP_REPETITIONS);
     }
 
     #[test]

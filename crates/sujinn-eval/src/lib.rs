@@ -12,6 +12,8 @@ pub mod runner;
 pub use dsh_backend::{
     AcceptanceVerifier, DshEvalBackend, PriceConfig, ScriptAcceptance, TASK_TOKEN_ENV, Verification,
 };
-pub use metrics::{ArmMetrics, EvalReport, evaluate};
+pub use metrics::{
+    ArmMetrics, BOOTSTRAP_REPETITIONS, BOOTSTRAP_SEED, EvalReport, PairedComparison, evaluate,
+};
 pub use model::{Arm, EvalRun, EvalSuite, EvalTask, TaskKind, planned_runs, read_runs};
 pub use runner::{EvalBackend, EvalRunner, RunOutput, RunRequest};
