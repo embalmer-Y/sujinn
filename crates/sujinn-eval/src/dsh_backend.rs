@@ -308,6 +308,8 @@ impl EvalBackend for DshEvalBackend {
         let workspace = self.work_root.join(Self::workspace_name(&request.run_id));
         std::fs::create_dir_all(&workspace)
             .with_context(|| format!("create eval workspace {}", workspace.display()))?;
+        let workspace = fs::canonicalize(&workspace)
+            .with_context(|| format!("resolve eval workspace {}", workspace.display()))?;
         if let (Some(fixture_dir), Some(fixture_root)) =
             (&request.task.fixture_dir, &self.fixture_root)
         {
@@ -610,6 +612,7 @@ mod tests {
             id: "test".into(),
             currency: "CNY".into(),
             effective_from: "2026-12-28".into(),
+            schedule: None,
             models: vec![ModelPrice {
                 provider: "sujinn-gateway".into(),
                 model: "sujinn-dev".into(),

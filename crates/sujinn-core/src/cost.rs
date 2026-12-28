@@ -8,6 +8,7 @@
 //! DSH ACP 的 `used/size` 是上下文占用，不是这里的总 token。真实成本应来自
 //! 模型网关按任务令牌记录的分项用量；评测/开发环境可用同一个 schema。
 
+use chrono::{DateTime, Datelike, FixedOffset, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use sujinn_proto::Event;
 
@@ -122,7 +123,82 @@ pub struct PriceTable {
     pub id: String,
     pub currency: String,
     pub effective_from: String,
+    /// 可选的峰谷时段定义；有它时，`time_of_day` 为 `peak`/`off_peak` 的价格行
+    /// 会按调用时间自动选择。历史成本仍固化在事件里，不重算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<PriceSchedule>,
     pub models: Vec<ModelPrice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceSchedule {
+    /// 相对 UTC 的本地偏移分钟数，例如 Asia/Shanghai = 480。
+    pub utc_offset_minutes: i32,
+    /// ISO 星期：1=周一..7=周日。默认周一到周五。
+    #[serde(default = "default_price_weekdays")]
+    pub weekdays: Vec<u8>,
+    /// 高峰时段（本地 HH:MM，左闭右开）。
+    pub peak_windows: Vec<PriceWindow>,
+    /// 本地日期 YYYY-MM-DD；这些日期全天按谷时处理。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holidays: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceWindow {
+    pub start: String,
+    pub end: String,
+}
+
+fn default_price_weekdays() -> Vec<u8> {
+    vec![1, 2, 3, 4, 5]
+}
+
+impl PriceSchedule {
+    /// 给定 UTC 时间，是否落在配置的高峰时段内。
+    pub fn is_peak_at(&self, at: DateTime<Utc>) -> Result<bool> {
+        let offset_seconds = self
+            .utc_offset_minutes
+            .checked_mul(60)
+            .and_then(FixedOffset::east_opt)
+            .ok_or_else(|| {
+                CoreError::Invalid("invalid price schedule utc_offset_minutes".into())
+            })?;
+        if self.weekdays.iter().any(|day| !(1..=7).contains(day)) {
+            return Err(CoreError::Invalid(
+                "price schedule weekdays must be 1..=7".into(),
+            ));
+        }
+        let local = at.with_timezone(&offset_seconds);
+        let date = local.date_naive().format("%Y-%m-%d").to_string();
+        if self.holidays.iter().any(|holiday| holiday == &date) {
+            return Ok(false);
+        }
+        if !self
+            .weekdays
+            .contains(&(local.weekday().number_from_monday() as u8))
+        {
+            return Ok(false);
+        }
+        for window in &self.peak_windows {
+            let start = NaiveTime::parse_from_str(&window.start, "%H:%M").map_err(|_| {
+                CoreError::Invalid(format!("invalid peak window start {:?}", window.start))
+            })?;
+            let end = NaiveTime::parse_from_str(&window.end, "%H:%M").map_err(|_| {
+                CoreError::Invalid(format!("invalid peak window end {:?}", window.end))
+            })?;
+            if start >= end {
+                return Err(CoreError::Invalid(format!(
+                    "peak window must have start < end: {}..{}",
+                    window.start, window.end
+                )));
+            }
+            if local.time() >= start && local.time() < end {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl PriceTable {
@@ -139,10 +215,55 @@ impl PriceTable {
             })
     }
 
+    /// 按调用时间选择价格行。若有 schedule：先找精确的 `peak`/`off_peak` 行，
+    /// 找不到则退回 `time_of_day` 为空的行；两者都没有则报错。
+    pub fn price_for_at(
+        &self,
+        provider: &str,
+        model: &str,
+        at: DateTime<Utc>,
+    ) -> Result<&ModelPrice> {
+        let Some(schedule) = &self.schedule else {
+            return self.price_for(provider, model);
+        };
+        let label = if schedule.is_peak_at(at)? {
+            "peak"
+        } else {
+            "off_peak"
+        };
+        if let Some(price) = self.models.iter().find(|price| {
+            price.provider == provider
+                && price.model == model
+                && price.time_of_day.as_deref() == Some(label)
+        }) {
+            return Ok(price);
+        }
+        if let Some(price) = self.models.iter().find(|price| {
+            price.provider == provider && price.model == model && price.time_of_day.is_none()
+        }) {
+            return Ok(price);
+        }
+        Err(CoreError::NotFound(format!(
+            "no price for {provider}/{model} in time_of_day={label} or fallback row in price table {}",
+            self.id
+        )))
+    }
+
     /// 用本地价格表计算一次 token 成本。每个分项单独向上取整到 micros。
     pub fn cost(&self, provider: &str, model: &str, usage: TokenUsage) -> Result<UsageCost> {
+        self.cost_at(provider, model, usage, Utc::now())
+    }
+
+    /// 在指定 UTC 时间计算成本；供测试和可复现的报告使用。
+    pub fn cost_at(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: TokenUsage,
+        at: DateTime<Utc>,
+    ) -> Result<UsageCost> {
         usage.validate()?;
-        let price = self.price_for(provider, model)?;
+        let price = self.price_for_at(provider, model, at)?;
         let components = CostComponents {
             input_uncached: charge(
                 usage.input_uncached,
@@ -438,6 +559,8 @@ pub fn record_outcome(events: &EventLog, outcome: &TaskOutcome) -> Result<Event>
 mod tests {
     use std::sync::Arc;
 
+    use chrono::TimeZone;
+
     use super::*;
     use crate::Db;
 
@@ -446,6 +569,7 @@ mod tests {
             id: "test-prices-1".into(),
             currency: "CNY".into(),
             effective_from: "2026-12-28".into(),
+            schedule: None,
             models: vec![ModelPrice {
                 provider: "test".into(),
                 model: "test-model".into(),
@@ -459,6 +583,43 @@ mod tests {
                 service_tier: None,
                 notes: None,
             }],
+        }
+    }
+
+    fn scheduled_price_table() -> PriceTable {
+        let price = |time_of_day: &str, input: u64| ModelPrice {
+            provider: "test".into(),
+            model: "sched-model".into(),
+            model_version: Some("v1".into()),
+            input_uncached_micros_per_million_tokens: input,
+            cache_read_micros_per_million_tokens: 0,
+            cache_write_micros_per_million_tokens: 0,
+            output_micros_per_million_tokens: input,
+            reasoning_micros_per_million_tokens: input,
+            time_of_day: Some(time_of_day.into()),
+            service_tier: None,
+            notes: None,
+        };
+        PriceTable {
+            id: "scheduled-prices".into(),
+            currency: "CNY".into(),
+            effective_from: "2026-12-28".into(),
+            schedule: Some(PriceSchedule {
+                utc_offset_minutes: 480,
+                weekdays: vec![1, 2, 3, 4, 5],
+                peak_windows: vec![
+                    PriceWindow {
+                        start: "09:00".into(),
+                        end: "12:00".into(),
+                    },
+                    PriceWindow {
+                        start: "14:00".into(),
+                        end: "18:00".into(),
+                    },
+                ],
+                holidays: vec!["2026-12-28".into()],
+            }),
+            models: vec![price("peak", 2_000_000), price("off_peak", 1_000_000)],
         }
     }
 
@@ -512,6 +673,50 @@ mod tests {
         assert_eq!(cost.price_table, "test-prices-1");
         assert_eq!(cost.currency, "CNY");
         cost.validate().unwrap();
+    }
+
+    #[test]
+    fn price_schedule_selects_peak_and_off_peak_rows() {
+        let table = scheduled_price_table();
+        let peak = Utc.with_ymd_and_hms(2026, 12, 21, 2, 0, 0).unwrap();
+        let lunch = Utc.with_ymd_and_hms(2026, 12, 21, 4, 30, 0).unwrap();
+        let evening = Utc.with_ymd_and_hms(2026, 12, 21, 10, 30, 0).unwrap();
+        let weekend = Utc.with_ymd_and_hms(2026, 12, 26, 2, 0, 0).unwrap();
+        let holiday = Utc.with_ymd_and_hms(2026, 12, 28, 2, 0, 0).unwrap();
+
+        assert_eq!(
+            table
+                .price_for_at("test", "sched-model", peak)
+                .unwrap()
+                .time_of_day
+                .as_deref(),
+            Some("peak")
+        );
+        for time in [lunch, evening, weekend, holiday] {
+            assert_eq!(
+                table
+                    .price_for_at("test", "sched-model", time)
+                    .unwrap()
+                    .time_of_day
+                    .as_deref(),
+                Some("off_peak")
+            );
+        }
+        let usage = TokenUsage::new(1_000_000, 0, 0, 0, 0);
+        assert_eq!(
+            table
+                .cost_at("test", "sched-model", usage, peak)
+                .unwrap()
+                .amount_micros,
+            2_000_000
+        );
+        assert_eq!(
+            table
+                .cost_at("test", "sched-model", usage, lunch)
+                .unwrap()
+                .amount_micros,
+            1_000_000
+        );
     }
 
     #[test]

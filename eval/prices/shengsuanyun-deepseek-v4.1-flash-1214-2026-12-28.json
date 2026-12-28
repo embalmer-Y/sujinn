@@ -1,0 +1,42 @@
+{
+  "id": "shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28",
+  "currency": "CNY",
+  "effective_from": "2026-12-28",
+  "schedule": {
+    "utc_offset_minutes": 480,
+    "weekdays": [1, 2, 3, 4, 5],
+    "peak_windows": [
+      {"start": "09:00", "end": "12:00"},
+      {"start": "14:00", "end": "18:00"}
+    ],
+    "holidays": []
+  },
+  "models": [
+    {
+      "provider": "shengsuanyun",
+      "model": "deepseek/deepseek-v4.1-flash-1214",
+      "model_version": "DeepSeek-V4.1-Flash-1214",
+      "input_uncached_micros_per_million_tokens": 2000000,
+      "cache_read_micros_per_million_tokens": 40000,
+      "cache_write_micros_per_million_tokens": 0,
+      "output_micros_per_million_tokens": 8000000,
+      "reasoning_micros_per_million_tokens": 8000000,
+      "time_of_day": "peak",
+      "service_tier": null,
+      "notes": "Peak CN pricing from router model page: input 2 CNY/M, output 8 CNY/M, cache read 0.04 CNY/M. Beijing time weekdays 09:00-12:00 and 14:00-18:00. Router responses observed provider=Other-D-1; reconcile with router billing."
+    },
+    {
+      "provider": "shengsuanyun",
+      "model": "deepseek/deepseek-v4.1-flash-1214",
+      "model_version": "DeepSeek-V4.1-Flash-1214",
+      "input_uncached_micros_per_million_tokens": 1000000,
+      "cache_read_micros_per_million_tokens": 20000,
+      "cache_write_micros_per_million_tokens": 0,
+      "output_micros_per_million_tokens": 4000000,
+      "reasoning_micros_per_million_tokens": 4000000,
+      "time_of_day": "off_peak",
+      "service_tier": null,
+      "notes": "Off-peak CN pricing from router /api/v1/models: input 1 CNY/M, output 4 CNY/M, cache read 0.02 CNY/M. Peak windows are the weekday times above. Holidays are not yet listed. Router responses observed provider=Other-D-1; reconcile with router billing."
+    }
+  ]
+}

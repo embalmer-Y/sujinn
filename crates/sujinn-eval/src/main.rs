@@ -251,19 +251,22 @@ async fn run(args: RunArgs) -> Result<()> {
         None => default_tools_mcp()?,
     };
 
-    if args.out.exists() && args.out.join("runs.jsonl").exists() {
-        bail!(
-            "{} already contains runs.jsonl; choose a new output directory",
-            args.out.display()
-        );
-    }
     fs::create_dir_all(&args.out)
         .with_context(|| format!("create output dir {}", args.out.display()))?;
-    let runs_path = args.out.join("runs.jsonl");
-    let report_path = args.out.join("report.json");
-    let meta_path = args.out.join("meta.json");
-    let work_root = args.out.join("work");
-    let acp_root = args.out.join("acp");
+    // DSH 通过文件路径加载启动 patch 插件；相对路径会被当作 npm 包名。
+    let out = fs::canonicalize(&args.out)
+        .with_context(|| format!("resolve output dir {}", args.out.display()))?;
+    if out.join("runs.jsonl").exists() {
+        bail!(
+            "{} already contains runs.jsonl; choose a new output directory",
+            out.display()
+        );
+    }
+    let runs_path = out.join("runs.jsonl");
+    let report_path = out.join("report.json");
+    let meta_path = out.join("meta.json");
+    let work_root = out.join("work");
+    let acp_root = out.join("acp");
 
     let gateway_url = args.gateway_url.trim_end_matches('/').to_string();
     let adapter = DshAdapter::new(acp_root, Arc::new(AllowAll));
