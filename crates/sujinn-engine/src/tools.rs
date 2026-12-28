@@ -164,6 +164,11 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         approval: ApprovalPolicy::Never,
     },
     ToolSpec {
+        id: "pdf.write",
+        description: "在 staging 内创建含中文的简单 PDF",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
+    ToolSpec {
         id: "pdf.merge",
         description: "合并 staging 内多个 PDF",
         approval: ApprovalPolicy::WhenOverwriting,
@@ -186,6 +191,7 @@ pub const PYTHON_TOOL_IDS: &[&str] = &[
     "pptx.read",
     "pptx.write",
     "pdf.read",
+    "pdf.write",
     "pdf.merge",
     "pdf.render",
 ];
@@ -1243,6 +1249,29 @@ with open(sys.argv[1], "wb") as handle:
         assert_eq!(rendered["page_count"], 2);
         assert_eq!(rendered["files"].as_array().unwrap().len(), 2);
         assert!(dir.path().join("pages/page-0001.png").is_file());
+    }
+
+    #[test]
+    fn pdf_write_supports_chinese_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbox = python_tools(dir.path());
+        let args = json!({
+            "path": "report.pdf",
+            "pages": ["票据归档报告", "第二页"]
+        });
+        let written = toolbox.call("pdf.write", args.clone(), false).unwrap();
+        assert_eq!(written["input_pages"], 2);
+        assert_eq!(written["page_count"], 2);
+
+        let read = toolbox
+            .call("pdf.read", json!({"path": "report.pdf"}), false)
+            .unwrap();
+        assert_eq!(read["page_count"], 2);
+        let text = read["pages"][0]["text"].as_str().unwrap();
+        assert!(text.contains("票据归档"));
+
+        let error = toolbox.call("pdf.write", args, false).unwrap_err();
+        assert!(matches!(error, ToolError::ApprovalRequired(_)));
     }
 
     #[test]

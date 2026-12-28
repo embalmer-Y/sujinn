@@ -366,6 +366,39 @@ def pdf_read(args: dict, root: Path, approved: bool):
     return {"path": raw, "page_count": len(reader.pages), "pages": pages}
 
 
+def pdf_write(args: dict, root: Path, approved: bool):
+    from fpdf import FPDF
+
+    raw = require_str(args, "path")
+    path = safe_path(root, raw)
+    check_overwrite(path, approved, "pdf.write")
+    pages = args.get("pages")
+    if not isinstance(pages, list) or not pages:
+        fail("invalid_input", "pages must be a non-empty list of strings")
+    for page in pages:
+        if not isinstance(page, str):
+            fail("invalid_input", "each page must be a string")
+    ensure_parent(root, path)
+    font_path = Path(__file__).resolve().parent.parent / "fonts" / "NotoSansSC.ttf"
+    if not font_path.is_file():
+        fail("unsupported", "NotoSansSC.ttf is missing from runtime/fonts")
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_font("NotoSC", "", str(font_path))
+    pdf.set_font("NotoSC", size=12)
+    for page in pages:
+        pdf.add_page()
+        if page:
+            pdf.multi_cell(0, 8, page)
+    pdf.output(str(path))
+    return {
+        "path": raw,
+        "input_pages": len(pages),
+        "page_count": pdf.page_no(),
+        "bytes": path.stat().st_size,
+    }
+
+
 def pdf_merge(args: dict, root: Path, approved: bool):
     from pypdf import PdfReader, PdfWriter
 
@@ -463,6 +496,7 @@ TOOLS = {
     "pptx.read": pptx_read,
     "pptx.write": pptx_write,
     "pdf.read": pdf_read,
+    "pdf.write": pdf_write,
     "pdf.merge": pdf_merge,
     "pdf.render": pdf_render,
 }
