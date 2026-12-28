@@ -156,7 +156,7 @@ smoke 子集示例：
 - **C**：无经验；最多 4 次新会话，复用同一任务工作区和同一任务预算；成功即停，累计成本达到预算后不再开新会话。每次尝试有独立的 `SUJINN_TASK_TOKEN`，成本按各次网关用量求和。
 - **D**：同任务族且任务提示命中卡片触发词时才注入；当前是单轮 Worker 下的相关性门控近似，不是多轮/阶段切换门控。
 
-每次 run 的 `attempts` 记录实际 worker 会话数；报告给出 `worker_attempts` 和 `retry_rate`。经验库格式见 `eval/experience/smoke-synthetic.json`。该文件是**仅用于管道测试的合成卡**，不是开发任务构建的验证经验库；正式 R0 前必须用 `dev-20` 构建并冻结真实经验库，经验集与测试集实例隔离。当前 `dev-20` 的夹具和验收已完成，但经验抽取/构建仍需真实模型运行。
+每次 run 的 `attempts` 记录实际 worker 会话数；报告给出 `worker_attempts` 和 `retry_rate`。经验库格式见 `eval/experience/smoke-synthetic.json`。该文件是**仅用于管道测试的合成卡**。真实开发运行已构建并冻结 `experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json`：真实模型 B 臂 20/20 accepted 且都在统一预算内，5 张卡各至少 4 次 verified success；运行证据见 `calibrations/experience-freeze-2026-12-28-deepseek-v4.1-flash-1214.json`。经验集与测试集实例隔离。
 
 默认情况下，`run` 会调用 `ExperienceBank::validate_for_experiment()`：启用的卡片必须有至少 2 次已验证成功、`harm_rate < 0.05`、来源任务和非空最近验证时间；不满足时在开始运行前拒绝。`--allow-unverified-experience` 只用于 smoke 或候选库调参，不能用于正式 R0 报告。`meta.json` 会记录该开关。
 
