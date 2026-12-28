@@ -41,7 +41,7 @@
 1. **工具面**：这些 Agent 都自带 shell、文件、网页或网络工具，而消费版 sujinn 的目标是固定工具、无任意 shell。Qwen Code 和 WorkBuddy Code CLI 都提供了工具允许/排除参数（Qwen：`--allowed-tools`/`--exclude-tools`/`--max-tool-calls`；WorkBuddy：`--tools`/`--allowedTools`/`--disallowedTools`/`--strict-mcp-config`），但**还没有做“禁用到只剩 sujinn 工具”的端到端验证**，接入前必须验证，否则会绕过现有安全设计。
 2. **模型与计费**：消费版的模型访问走云网关 + 任务短期令牌。Qwen Code 有 `--openai-base-url`/`--openai-api-key`，WorkBuddy Code CLI 可通过 `models.json` 指向 OpenAI 兼容端点；都仍需实测与 sujinn 网关、逐任务令牌、预算和 usage 回传的配合。**不能用用户自己的 Claude/ChatGPT 订阅账号替厂商套餐付费**。成本仍以网关按任务令牌记录为准。
 3. **沙箱与权限**：Android 上没有可用的任务级沙箱；当前验证环境（proot）没有 bwrap/namespaces，tawcroot 的沙箱能力仍需在 R1 验证。Agent 自带的沙箱（Codex 已实测失败）不能作为安全依赖；需要后端把命令/文件/外网/删除等动作交给 sujinn 审批和策略引擎。
-4. **许可证与 ToS**：Qwen Code 仓库是 Apache-2.0，许可证最清楚；Claude Code、Copilot、Cursor、Amp 等专有客户端不适合打包进厂商代付的消费版。**WorkBuddy Code CLI 的许可证口径不一致**：包内 `LICENSE.txt` 是标准 MIT 文本（Copyright 2023 Tencent Cloud），但 `package.json` 写的是“SEE LICENSE IN README.md”，README 没有许可声明；同时官方服务协议另有限制。在法务确认前不能按 MIT 直接随消费版分发。Crush 的 FSL 也不是 OSI 开源，需单独评估。tawc 的 GPL 与 sujinn 的许可证方案仍是上线门禁。
+4. **许可证与 ToS**：Qwen Code 仓库是 Apache-2.0，许可证最清楚；Claude Code、Copilot、Cursor、Amp 等专有客户端不适合打包进厂商代付的消费版。**WorkBuddy Code CLI 的许可证口径不一致**：包内 `LICENSE.txt` 是标准 MIT 文本（Copyright 2023 Tencent Cloud），但 `package.json` 写的是“SEE LICENSE IN README.md”，README 没有许可声明；同时官方服务协议另有限制。用户后下载能降低再分发风险，但集成条款/ToS 仍需确认；在法务确认前不进服务目录。Crush 的 FSL 也不是 OSI 开源，需单独评估。tawc 的 GPL 与 sujinn 的许可证方案仍是上线门禁。
 5. **上下文和记忆**：ACP 标准化会话与工具调用，但不标准化 sujinn 的 Task Playbook 注入。每个后端都要验证记忆注入位置、token 预算、验收与失败重试的对接方式。
 6. **体积**：实测两次安装分别约 620 MB 和 731 MB；每个后端包体通常 100–400 MB。当前目标 rootfs/APK 约 1 GB，不可能同时塞入多个；要么构建时选一个默认后端，要么另做签名、审核、回滚的按需下载机制。
 
@@ -49,8 +49,8 @@
 
 - 引擎定义稳定的 `AgentBackend` 接口：能力探测、会话启动/恢复、prompt/事件流、取消、权限/工具桥、模型端点、用量、产物映射。现有 `AgentAdapter` 只有 `id/detect/start`，不够支撑长期会话和多后端。
 - v1 只交付 DSH；通过接口接入，避免把引擎写死到 DSH 内部协议。DSH 仍是默认后端，因为已经有手机运行验证和（待验证的）工具面裁剪方案。
-- R1 第二后端优先选 **Qwen Code**（Apache-2.0、内置 ACP、自定义 OpenAI 端点和工具裁剪参数已在帮助中出现），OpenCode 作为备选；不发布。检查它能否禁用原生工具、指向云网关、逐次审批、正确映射任务和产物。WorkBuddy Code CLI 技术条件也基本满足，但许可证确认前不作为默认分发后端；WorkBuddy 桌面端不作为后端。
-- 消费版**不开放用户在 guest 里任意安装/切换 Agent**；后端由 sujinn 审核，随版本或签名渠道交付。当前“不运行时下载可执行代码”的规则优先，所以未来后端默认走构建时打包；若要做在线增包，需要单独设计和决定。
+- R1 第二后端优先选 **Qwen Code**（Apache-2.0、内置 ACP、自定义 OpenAI 端点和工具裁剪参数已在帮助中出现），OpenCode 作为备选；由开发者在开发机临时下载，不进入仓库/APK/rootfs。检查它能否禁用原生工具、指向云网关、逐次审批、正确映射任务和产物。WorkBuddy Code CLI 技术条件也基本满足，但许可证/ToS 确认前不进目录；WorkBuddy 桌面端不作为后端。
+- 消费版**不预装、不镜像第三方 CLI**；用户主动从官方源下载审核目录中的服务，并自行接受厂商许可；sujinn 只提供目录、安装器、适配器和隔离（详见 design-v2 §5.4）。不开放任意 URL/任意包；用户下载不自动解决集成条款、ToS、商标和商店政策。
 - **只换模型供应商不需要新增 Agent 后端**：模型网关/provider 适配即可。多后端的价值是降低对单一 harness 的依赖，不改变一个主 Bot 的产品面。
 
 ## 尚未验证
@@ -61,6 +61,7 @@
 - Qwen Code / WorkBuddy Code 自定义模型端点与 sujinn 任务令牌的兼容性。
 - WorkBuddy Code CLI 许可证口径、WorkBuddy 桌面端是否仅作为 GUI 前端，以及两者的正式法律意见。
 - WorkBuddy 桌面端在 Ubuntu/UOS 上的实际安装（官方环境要求列 UOS/麒麟，但也提供其他 Linux 发行版 `.deb`；本环境无显示，未安装）。
+- 用户后下载流程、服务目录签名/校验、Service Manager、独立服务槽隔离、ACP 权限拦截、动态下载的 Android 商店政策，以及自有账号/BYOK 的计费口径。
 
 ## 参考
 
