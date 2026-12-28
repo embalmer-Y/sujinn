@@ -104,7 +104,10 @@ python3 eval/freeze_experience.py \
 - 开发任务 B 臂（候选经验库）：20/20 accepted 且都在 B 内，总成本 88,024
   micros；5 个任务族各 4 个 verified success，冻结经验库通过严格门禁。
 - 四臂冒烟（`dev-sp02-totals`）：A/B/C/D 均 accepted，C 在成功时只跑 1 次会话。
-- **40+8 正式 K=8 四臂评测尚未运行**；上述开发运行不能作为最终测试集结论。
+- **40+8 正式 K=8 四臂评测已完成**：1536 次真实模型运行，A/B/C/D 的
+  success@B 分别为 65.9%/60.9%/66.4%/63.3%；主集上未观察到记忆臂的显著收益。
+  详见 [最终报告](reports/r0-2026-12-28-deepseek-v4.1-flash-1214/README.md)。
+  上述开发运行不能代替最终测试集结论。
 
 冻结经验库是 `experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json`；
 候选库 `experience/dev-seed-candidate.json` 只剩审计/复现用途。冻结报告明确
@@ -162,4 +165,10 @@ smoke 子集示例：
 
 报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、模型成本分项合计（input_uncached/cache_read/cache_write/output/reasoning/tool/other，单位 micros）、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。成本分项目前只覆盖计费模型调用，不包含工具、记忆构建、人工或设备成本。
 
-任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。真实价格表、统一预算、开发任务 A/B 运行和冻结经验库已就绪；仍缺 40+8 正式 K=8 四臂运行与最终报告。正式报告前仍需确认价格表与供应商账单对账、run 顺序/harness，以及（如适用）独立 harm 审计。
+任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式
+40+8 / K=8 / 四臂运行已完成，报告与原始 runs 证据在
+`reports/r0-2026-12-28-deepseek-v4.1-flash-1214/`。结论只对当前冻结的
+价格/预算/经验库成立；本轮 B=9200 由谷时开发 A 臂校准但正式运行跨越峰时，
+430 个验收通过的 run 超 B，下一轮必须固定价格场景或按同一峰谷口径校准预算。
+官方逐笔账单对账、独立 harm 审计和完整成本口径（工具、记忆构建、人工、设备）
+仍需补齐。

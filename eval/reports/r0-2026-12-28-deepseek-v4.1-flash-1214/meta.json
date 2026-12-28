@@ -1,0 +1,44 @@
+{
+  "suite": "r0-main",
+  "suite_version": "r0-2026-12-28",
+  "k": 8,
+  "arms": [
+    "no_memory",
+    "experience",
+    "equal_budget_retry",
+    "selective_injection"
+  ],
+  "tasks": 48,
+  "planned_runs": 1536,
+  "completed_runs": 1536,
+  "provider": "shengsuanyun",
+  "model": "deepseek/deepseek-v4.1-flash-1214",
+  "gateway_url": "http://127.0.0.1:8788",
+  "price_table": {
+    "id": "shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28",
+    "currency": "CNY",
+    "effective_from": "2026-12-28"
+  },
+  "price_file": "eval/prices/shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28.json",
+  "fixture_root": "/root/project/sujinn/eval/fixtures",
+  "acceptance_root": "/root/project/sujinn/eval/acceptance",
+  "tools_mcp": "/root/project/sujinn/target/debug/sujinn-tools-mcp",
+  "python_tools": "/root/project/sujinn/runtime/python/doc_tools.py",
+  "experience": {
+    "path": "eval/experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json",
+    "name": "sujinn-r0-frozen-deepseek-v4.1-flash-1214",
+    "version": "frozen-2026-12-28",
+    "cards": 5,
+    "allow_unverified": false
+  },
+  "web": {
+    "allow_hosts": [],
+    "search_url": null,
+    "search_key_env": null
+  },
+  "started_at": 1798438186,
+  "finished_at": 1798461628,
+  "status": "completed",
+  "runs_file": "/root/project/sujinn/eval/runs/deepseek-pilot/final-k8-2026-12-28/runs.jsonl",
+  "report_file": "/root/project/sujinn/eval/runs/deepseek-pilot/final-k8-2026-12-28/report.json"
+}

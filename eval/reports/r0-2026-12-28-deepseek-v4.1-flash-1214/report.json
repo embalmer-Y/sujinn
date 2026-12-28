@@ -1,0 +1,920 @@
+{
+  "suite": "r0-main",
+  "suite_version": "r0-2026-12-28",
+  "k": 8,
+  "planned_runs": 1536,
+  "all_arms": [
+    {
+      "arm": "no_memory",
+      "runs": 384,
+      "tasks": 48,
+      "repeats_per_task": 8,
+      "accepted_runs": 351,
+      "successes_at_budget": 253,
+      "success_at_budget": 0.6588541666666666,
+      "cps_at_budget_micros": 14765.588932806324,
+      "cps_accepted_micros": 10643.002849002849,
+      "total_cost_micros": 3735694,
+      "mean_cost_micros": 9728.369791666666,
+      "p50_cost_micros": 6587,
+      "p90_cost_micros": 14579,
+      "p99_cost_micros": 67924,
+      "budget_exhausted_rate": 0.057291666666666664,
+      "cache_hit_rate": 0.9594887692711188,
+      "mean_wall_ms": 15159.3671875,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 8,
+      "pass_at_1": 0.9140625,
+      "pass_pow_k": 0.875,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 3,
+        "keywords.any": 3,
+        "keywords.required": 8,
+        "manifest.rows": 6,
+        "must_not_exist.manifest.csv": 5,
+        "sources.cited": 8
+      },
+      "worker_attempts": 384,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.5416666666666666,
+        0.7682291666666666
+      ],
+      "cps_at_budget_ci95_micros": [
+        9411.874576271186,
+        23757.16194331984
+      ],
+      "budget_curve": {
+        "0.5B": 0.22135416666666666,
+        "0.75B": 0.5078125,
+        "1.25B": 0.7864583333333334,
+        "B": 0.6588541666666666
+      },
+      "total_cost_components": {
+        "input_uncached": 817954,
+        "cache_read": 341268,
+        "cache_write": 0,
+        "output": 1720344,
+        "reasoning": 856128,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "experience",
+      "runs": 384,
+      "tasks": 48,
+      "repeats_per_task": 8,
+      "accepted_runs": 359,
+      "successes_at_budget": 234,
+      "success_at_budget": 0.609375,
+      "cps_at_budget_micros": 17583.25641025641,
+      "cps_accepted_micros": 11460.952646239555,
+      "total_cost_micros": 4114482,
+      "mean_cost_micros": 10714.796875,
+      "p50_cost_micros": 7521,
+      "p90_cost_micros": 16544,
+      "p99_cost_micros": 128568,
+      "budget_exhausted_rate": 0.0546875,
+      "cache_hit_rate": 0.9584971253689892,
+      "mean_wall_ms": 16175.677083333334,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 9,
+      "pass_at_1": 0.9348958333333334,
+      "pass_pow_k": 0.875,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 3,
+        "keywords.any": 3,
+        "keywords.forbidden": 1,
+        "keywords.required": 8,
+        "manifest.rows": 5,
+        "must_not_exist.manifest.csv": 5
+      },
+      "worker_attempts": 384,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.4947916666666667,
+        0.7239583333333334
+      ],
+      "cps_at_budget_ci95_micros": [
+        10799.217712177122,
+        29217.94230769231
+      ],
+      "budget_curve": {
+        "0.5B": 0.21614583333333334,
+        "0.75B": 0.4088541666666667,
+        "1.25B": 0.7552083333333334,
+        "B": 0.609375
+      },
+      "total_cost_components": {
+        "input_uncached": 873468,
+        "cache_read": 357042,
+        "cache_write": 0,
+        "output": 1848948,
+        "reasoning": 1035024,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "equal_budget_retry",
+      "runs": 384,
+      "tasks": 48,
+      "repeats_per_task": 8,
+      "accepted_runs": 351,
+      "successes_at_budget": 255,
+      "success_at_budget": 0.6640625,
+      "cps_at_budget_micros": 13917.443137254902,
+      "cps_accepted_micros": 10110.962962962964,
+      "total_cost_micros": 3548948,
+      "mean_cost_micros": 9242.052083333334,
+      "p50_cost_micros": 6961,
+      "p90_cost_micros": 14173,
+      "p99_cost_micros": 69758,
+      "budget_exhausted_rate": 0.0859375,
+      "cache_hit_rate": 0.9529583667845983,
+      "mean_wall_ms": 14457.213541666666,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 8,
+      "pass_at_1": 0.9140625,
+      "pass_pow_k": 0.8541666666666666,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 1,
+        "keywords.any": 1,
+        "keywords.required": 8,
+        "manifest.rows": 8,
+        "must_not_exist.manifest.csv": 7,
+        "sources.cited": 8
+      },
+      "worker_attempts": 409,
+      "retry_rate": 0.5208333333333334,
+      "success_at_budget_ci95": [
+        0.5494791666666666,
+        0.7734375
+      ],
+      "cps_at_budget_ci95_micros": [
+        9497.149825783972,
+        20751.4
+      ],
+      "budget_curve": {
+        "0.5B": 0.23177083333333334,
+        "0.75B": 0.4947916666666667,
+        "1.25B": 0.7760416666666666,
+        "B": 0.6640625
+      },
+      "total_cost_components": {
+        "input_uncached": 809317,
+        "cache_read": 301211,
+        "cache_write": 0,
+        "output": 1674732,
+        "reasoning": 763688,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "selective_injection",
+      "runs": 384,
+      "tasks": 48,
+      "repeats_per_task": 8,
+      "accepted_runs": 354,
+      "successes_at_budget": 243,
+      "success_at_budget": 0.6328125,
+      "cps_at_budget_micros": 15631.415637860082,
+      "cps_accepted_micros": 10730.0395480226,
+      "total_cost_micros": 3798434,
+      "mean_cost_micros": 9891.755208333334,
+      "p50_cost_micros": 7477,
+      "p90_cost_micros": 14461,
+      "p99_cost_micros": 127353,
+      "budget_exhausted_rate": 0.052083333333333336,
+      "cache_hit_rate": 0.9576230841379598,
+      "mean_wall_ms": 14829.234375,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 9,
+      "pass_at_1": 0.921875,
+      "pass_pow_k": 0.875,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 1,
+        "keywords.any": 2,
+        "keywords.required": 8,
+        "manifest.rows": 4,
+        "must_not_exist.manifest.csv": 7,
+        "sources.cited": 8
+      },
+      "worker_attempts": 384,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.515625,
+        0.7447916666666666
+      ],
+      "cps_at_budget_ci95_micros": [
+        9879.035714285714,
+        25550.88888888889
+      ],
+      "budget_curve": {
+        "0.5B": 0.22916666666666666,
+        "0.75B": 0.40625,
+        "1.25B": 0.7786458333333334,
+        "B": 0.6328125
+      },
+      "total_cost_components": {
+        "input_uncached": 861152,
+        "cache_read": 339570,
+        "cache_write": 0,
+        "output": 1733788,
+        "reasoning": 863924,
+        "tool": 0,
+        "other": 0
+      }
+    }
+  ],
+  "main_arms": [
+    {
+      "arm": "no_memory",
+      "runs": 320,
+      "tasks": 40,
+      "repeats_per_task": 8,
+      "accepted_runs": 298,
+      "successes_at_budget": 200,
+      "success_at_budget": 0.625,
+      "cps_at_budget_micros": 13848.58,
+      "cps_accepted_micros": 9294.348993288591,
+      "total_cost_micros": 2769716,
+      "mean_cost_micros": 8655.3625,
+      "p50_cost_micros": 7051,
+      "p90_cost_micros": 14049,
+      "p99_cost_micros": 35874,
+      "budget_exhausted_rate": 0.04375,
+      "cache_hit_rate": 0.9433219309237875,
+      "mean_wall_ms": 12275.046875,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 7,
+      "pass_at_1": 0.93125,
+      "pass_pow_k": 0.9,
+      "failure_classes": {
+        "keywords.required": 8,
+        "manifest.rows": 6,
+        "sources.cited": 8
+      },
+      "worker_attempts": 320,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.5,
+        0.746875
+      ],
+      "cps_at_budget_ci95_micros": [
+        10043.871900826447,
+        19803.79375
+      ],
+      "budget_curve": {
+        "0.5B": 0.1625,
+        "0.75B": 0.45,
+        "1.25B": 0.778125,
+        "B": 0.625
+      },
+      "total_cost_components": {
+        "input_uncached": 684741,
+        "cache_read": 226659,
+        "cache_write": 0,
+        "output": 1447628,
+        "reasoning": 410688,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "experience",
+      "runs": 320,
+      "tasks": 40,
+      "repeats_per_task": 8,
+      "accepted_runs": 306,
+      "successes_at_budget": 182,
+      "success_at_budget": 0.56875,
+      "cps_at_budget_micros": 16521.302197802197,
+      "cps_accepted_micros": 9826.3954248366,
+      "total_cost_micros": 3006877,
+      "mean_cost_micros": 9396.490625,
+      "p50_cost_micros": 8295,
+      "p90_cost_micros": 16372,
+      "p99_cost_micros": 25637,
+      "budget_exhausted_rate": 0.040625,
+      "cache_hit_rate": 0.9420137515461688,
+      "mean_wall_ms": 13014.359375,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 8,
+      "pass_at_1": 0.95625,
+      "pass_pow_k": 0.9,
+      "failure_classes": {
+        "keywords.forbidden": 1,
+        "keywords.required": 8,
+        "manifest.rows": 5
+      },
+      "worker_attempts": 320,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.440625,
+        0.690625
+      ],
+      "cps_at_budget_ci95_micros": [
+        11799.706976744186,
+        24182.806896551723
+      ],
+      "budget_curve": {
+        "0.5B": 0.1375,
+        "0.75B": 0.33125,
+        "1.25B": 0.74375,
+        "B": 0.56875
+      },
+      "total_cost_components": {
+        "input_uncached": 729249,
+        "cache_read": 236696,
+        "cache_write": 0,
+        "output": 1569972,
+        "reasoning": 470960,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "equal_budget_retry",
+      "runs": 320,
+      "tasks": 40,
+      "repeats_per_task": 8,
+      "accepted_runs": 296,
+      "successes_at_budget": 200,
+      "success_at_budget": 0.625,
+      "cps_at_budget_micros": 14411.485,
+      "cps_accepted_micros": 9737.489864864865,
+      "total_cost_micros": 2882297,
+      "mean_cost_micros": 9007.178125,
+      "p50_cost_micros": 7866,
+      "p90_cost_micros": 14173,
+      "p99_cost_micros": 35209,
+      "budget_exhausted_rate": 0.075,
+      "cache_hit_rate": 0.943696491640538,
+      "mean_wall_ms": 13016.2375,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 7,
+      "pass_at_1": 0.925,
+      "pass_pow_k": 0.875,
+      "failure_classes": {
+        "keywords.required": 8,
+        "manifest.rows": 8,
+        "sources.cited": 8
+      },
+      "worker_attempts": 342,
+      "retry_rate": 0.55,
+      "success_at_budget_ci95": [
+        0.503125,
+        0.74375
+      ],
+      "cps_at_budget_ci95_micros": [
+        10189.834782608696,
+        21067.180124223603
+      ],
+      "budget_curve": {
+        "0.5B": 0.165625,
+        "0.75B": 0.434375,
+        "1.25B": 0.759375,
+        "B": 0.625
+      },
+      "total_cost_components": {
+        "input_uncached": 713036,
+        "cache_read": 235269,
+        "cache_write": 0,
+        "output": 1469952,
+        "reasoning": 464040,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "selective_injection",
+      "runs": 320,
+      "tasks": 40,
+      "repeats_per_task": 8,
+      "accepted_runs": 300,
+      "successes_at_budget": 189,
+      "success_at_budget": 0.590625,
+      "cps_at_budget_micros": 14773.820105820107,
+      "cps_accepted_micros": 9307.506666666666,
+      "total_cost_micros": 2792252,
+      "mean_cost_micros": 8725.7875,
+      "p50_cost_micros": 8234,
+      "p90_cost_micros": 14425,
+      "p99_cost_micros": 22999,
+      "budget_exhausted_rate": 0.0375,
+      "cache_hit_rate": 0.9402952073981661,
+      "mean_wall_ms": 11827.396875,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 8,
+      "pass_at_1": 0.9375,
+      "pass_pow_k": 0.9,
+      "failure_classes": {
+        "keywords.required": 8,
+        "manifest.rows": 4,
+        "sources.cited": 8
+      },
+      "worker_attempts": 320,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.465625,
+        0.715625
+      ],
+      "cps_at_budget_ci95_micros": [
+        10741.1875,
+        21073.00657894737
+      ],
+      "budget_curve": {
+        "0.5B": 0.159375,
+        "0.75B": 0.33125,
+        "1.25B": 0.765625,
+        "B": 0.590625
+      },
+      "total_cost_components": {
+        "input_uncached": 729695,
+        "cache_read": 227049,
+        "cache_write": 0,
+        "output": 1472424,
+        "reasoning": 363084,
+        "tool": 0,
+        "other": 0
+      }
+    }
+  ],
+  "boundary_arms": [
+    {
+      "arm": "no_memory",
+      "runs": 64,
+      "tasks": 8,
+      "repeats_per_task": 8,
+      "accepted_runs": 53,
+      "successes_at_budget": 53,
+      "success_at_budget": 0.828125,
+      "cps_at_budget_micros": 18226.0,
+      "cps_accepted_micros": 18226.0,
+      "total_cost_micros": 965978,
+      "mean_cost_micros": 15093.40625,
+      "p50_cost_micros": 4375,
+      "p90_cost_micros": 23022,
+      "p99_cost_micros": 187153,
+      "budget_exhausted_rate": 0.125,
+      "cache_hit_rate": 0.9772755846061545,
+      "mean_wall_ms": 29580.96875,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 1,
+      "pass_at_1": 0.828125,
+      "pass_pow_k": 0.75,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 3,
+        "keywords.any": 3,
+        "must_not_exist.manifest.csv": 5
+      },
+      "worker_attempts": 64,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.578125,
+        1.0
+      ],
+      "cps_at_budget_ci95_micros": [
+        3713.1803278688526,
+        64106.51351351351
+      ],
+      "budget_curve": {
+        "0.5B": 0.515625,
+        "0.75B": 0.796875,
+        "1.25B": 0.828125,
+        "B": 0.828125
+      },
+      "total_cost_components": {
+        "input_uncached": 133213,
+        "cache_read": 114609,
+        "cache_write": 0,
+        "output": 272716,
+        "reasoning": 445440,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "experience",
+      "runs": 64,
+      "tasks": 8,
+      "repeats_per_task": 8,
+      "accepted_runs": 53,
+      "successes_at_budget": 52,
+      "success_at_budget": 0.8125,
+      "cps_at_budget_micros": 21300.096153846152,
+      "cps_accepted_micros": 20898.20754716981,
+      "total_cost_micros": 1107605,
+      "mean_cost_micros": 17306.328125,
+      "p50_cost_micros": 3737,
+      "p90_cost_micros": 19577,
+      "p99_cost_micros": 195908,
+      "budget_exhausted_rate": 0.125,
+      "cache_hit_rate": 0.9765871975466875,
+      "mean_wall_ms": 31982.265625,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 1,
+      "pass_at_1": 0.828125,
+      "pass_pow_k": 0.75,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 3,
+        "keywords.any": 3,
+        "must_not_exist.manifest.csv": 5
+      },
+      "worker_attempts": 64,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.5625,
+        0.984375
+      ],
+      "cps_at_budget_ci95_micros": [
+        3555.5409836065573,
+        78075.44444444444
+      ],
+      "budget_curve": {
+        "0.5B": 0.609375,
+        "0.75B": 0.796875,
+        "1.25B": 0.8125,
+        "B": 0.8125
+      },
+      "total_cost_components": {
+        "input_uncached": 144219,
+        "cache_read": 120346,
+        "cache_write": 0,
+        "output": 278976,
+        "reasoning": 564064,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "equal_budget_retry",
+      "runs": 64,
+      "tasks": 8,
+      "repeats_per_task": 8,
+      "accepted_runs": 55,
+      "successes_at_budget": 55,
+      "success_at_budget": 0.859375,
+      "cps_at_budget_micros": 12120.927272727273,
+      "cps_accepted_micros": 12120.927272727273,
+      "total_cost_micros": 666651,
+      "mean_cost_micros": 10416.421875,
+      "p50_cost_micros": 4143,
+      "p90_cost_micros": 10269,
+      "p99_cost_micros": 193982,
+      "budget_exhausted_rate": 0.140625,
+      "cache_hit_rate": 0.9716122667463921,
+      "mean_wall_ms": 21662.09375,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 1,
+      "pass_at_1": 0.859375,
+      "pass_pow_k": 0.75,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 1,
+        "keywords.any": 1,
+        "must_not_exist.manifest.csv": 7
+      },
+      "worker_attempts": 67,
+      "retry_rate": 0.375,
+      "success_at_budget_ci95": [
+        0.609375,
+        1.0
+      ],
+      "cps_at_budget_ci95_micros": [
+        3595.1875,
+        37797.64102564102
+      ],
+      "budget_curve": {
+        "0.5B": 0.5625,
+        "0.75B": 0.796875,
+        "1.25B": 0.859375,
+        "B": 0.859375
+      },
+      "total_cost_components": {
+        "input_uncached": 96281,
+        "cache_read": 65942,
+        "cache_write": 0,
+        "output": 204780,
+        "reasoning": 299648,
+        "tool": 0,
+        "other": 0
+      }
+    },
+    {
+      "arm": "selective_injection",
+      "runs": 64,
+      "tasks": 8,
+      "repeats_per_task": 8,
+      "accepted_runs": 54,
+      "successes_at_budget": 54,
+      "success_at_budget": 0.84375,
+      "cps_at_budget_micros": 18633.0,
+      "cps_accepted_micros": 18633.0,
+      "total_cost_micros": 1006182,
+      "mean_cost_micros": 15721.59375,
+      "p50_cost_micros": 4024,
+      "p90_cost_micros": 21764,
+      "p99_cost_micros": 182325,
+      "budget_exhausted_rate": 0.125,
+      "cache_hit_rate": 0.9771613673262501,
+      "mean_wall_ms": 29838.421875,
+      "mean_human_min": 0.0,
+      "zero_success_tasks": 1,
+      "pass_at_1": 0.84375,
+      "pass_pow_k": 0.75,
+      "failure_classes": {
+        "dsh_error: worker run timed out": 1,
+        "keywords.any": 2,
+        "must_not_exist.manifest.csv": 7
+      },
+      "worker_attempts": 64,
+      "retry_rate": 0.0,
+      "success_at_budget_ci95": [
+        0.59375,
+        1.0
+      ],
+      "cps_at_budget_ci95_micros": [
+        3617.3064516129034,
+        65905.23684210527
+      ],
+      "budget_curve": {
+        "0.5B": 0.578125,
+        "0.75B": 0.78125,
+        "1.25B": 0.84375,
+        "B": 0.84375
+      },
+      "total_cost_components": {
+        "input_uncached": 131457,
+        "cache_read": 112521,
+        "cache_write": 0,
+        "output": 261364,
+        "reasoning": 500840,
+        "tool": 0,
+        "other": 0
+      }
+    }
+  ],
+  "comparisons": [
+    {
+      "left": "no_memory",
+      "right": "experience",
+      "metric": "success_at_budget",
+      "tasks": 48,
+      "left_mean": 0.6588541666666666,
+      "right_mean": 0.609375,
+      "difference": 0.049479166666666664,
+      "ci95": [
+        -0.013020833333333334,
+        0.10677083333333333
+      ],
+      "permutation_p_value": 0.1336866313368663
+    },
+    {
+      "left": "no_memory",
+      "right": "equal_budget_retry",
+      "metric": "success_at_budget",
+      "tasks": 48,
+      "left_mean": 0.6588541666666666,
+      "right_mean": 0.6640625,
+      "difference": -0.005208333333333333,
+      "ci95": [
+        -0.046875,
+        0.0390625
+      ],
+      "permutation_p_value": 0.9069093090690931
+    },
+    {
+      "left": "no_memory",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 48,
+      "left_mean": 0.6588541666666666,
+      "right_mean": 0.6328125,
+      "difference": 0.026041666666666668,
+      "ci95": [
+        -0.026041666666666668,
+        0.08072916666666667
+      ],
+      "permutation_p_value": 0.41125887411258877
+    },
+    {
+      "left": "experience",
+      "right": "equal_budget_retry",
+      "metric": "success_at_budget",
+      "tasks": 48,
+      "left_mean": 0.609375,
+      "right_mean": 0.6640625,
+      "difference": -0.0546875,
+      "ci95": [
+        -0.1015625,
+        0.0
+      ],
+      "permutation_p_value": 0.0461953804619538
+    },
+    {
+      "left": "experience",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 48,
+      "left_mean": 0.609375,
+      "right_mean": 0.6328125,
+      "difference": -0.0234375,
+      "ci95": [
+        -0.0703125,
+        0.03125
+      ],
+      "permutation_p_value": 0.46925307469253075
+    },
+    {
+      "left": "equal_budget_retry",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 48,
+      "left_mean": 0.6640625,
+      "right_mean": 0.6328125,
+      "difference": 0.03125,
+      "ci95": [
+        -0.015625,
+        0.078125
+      ],
+      "permutation_p_value": 0.24287571242875713
+    }
+  ],
+  "main_comparisons": [
+    {
+      "left": "no_memory",
+      "right": "experience",
+      "metric": "success_at_budget",
+      "tasks": 40,
+      "left_mean": 0.625,
+      "right_mean": 0.56875,
+      "difference": 0.05625,
+      "ci95": [
+        -0.015625,
+        0.125
+      ],
+      "permutation_p_value": 0.15758424157584242
+    },
+    {
+      "left": "no_memory",
+      "right": "equal_budget_retry",
+      "metric": "success_at_budget",
+      "tasks": 40,
+      "left_mean": 0.625,
+      "right_mean": 0.625,
+      "difference": 0.0,
+      "ci95": [
+        -0.05,
+        0.05
+      ],
+      "permutation_p_value": 1.0
+    },
+    {
+      "left": "no_memory",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 40,
+      "left_mean": 0.625,
+      "right_mean": 0.590625,
+      "difference": 0.034375,
+      "ci95": [
+        -0.03125,
+        0.1
+      ],
+      "permutation_p_value": 0.36106389361063895
+    },
+    {
+      "left": "experience",
+      "right": "equal_budget_retry",
+      "metric": "success_at_budget",
+      "tasks": 40,
+      "left_mean": 0.56875,
+      "right_mean": 0.625,
+      "difference": -0.05625,
+      "ci95": [
+        -0.109375,
+        0.009375
+      ],
+      "permutation_p_value": 0.0918908109189081
+    },
+    {
+      "left": "experience",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 40,
+      "left_mean": 0.56875,
+      "right_mean": 0.590625,
+      "difference": -0.021875,
+      "ci95": [
+        -0.078125,
+        0.04375
+      ],
+      "permutation_p_value": 0.5834416558344165
+    },
+    {
+      "left": "equal_budget_retry",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 40,
+      "left_mean": 0.625,
+      "right_mean": 0.590625,
+      "difference": 0.034375,
+      "ci95": [
+        -0.021875,
+        0.090625
+      ],
+      "permutation_p_value": 0.290970902909709
+    }
+  ],
+  "boundary_comparisons": [
+    {
+      "left": "no_memory",
+      "right": "experience",
+      "metric": "success_at_budget",
+      "tasks": 8,
+      "left_mean": 0.828125,
+      "right_mean": 0.8125,
+      "difference": 0.015625,
+      "ci95": [
+        0.0,
+        0.046875
+      ],
+      "permutation_p_value": 1.0
+    },
+    {
+      "left": "no_memory",
+      "right": "equal_budget_retry",
+      "metric": "success_at_budget",
+      "tasks": 8,
+      "left_mean": 0.828125,
+      "right_mean": 0.859375,
+      "difference": -0.03125,
+      "ci95": [
+        -0.09375,
+        0.0
+      ],
+      "permutation_p_value": 1.0
+    },
+    {
+      "left": "no_memory",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 8,
+      "left_mean": 0.828125,
+      "right_mean": 0.84375,
+      "difference": -0.015625,
+      "ci95": [
+        -0.046875,
+        0.0
+      ],
+      "permutation_p_value": 1.0
+    },
+    {
+      "left": "experience",
+      "right": "equal_budget_retry",
+      "metric": "success_at_budget",
+      "tasks": 8,
+      "left_mean": 0.8125,
+      "right_mean": 0.859375,
+      "difference": -0.046875,
+      "ci95": [
+        -0.109375,
+        0.0
+      ],
+      "permutation_p_value": 0.5118488151184881
+    },
+    {
+      "left": "experience",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 8,
+      "left_mean": 0.8125,
+      "right_mean": 0.84375,
+      "difference": -0.03125,
+      "ci95": [
+        -0.0625,
+        0.0
+      ],
+      "permutation_p_value": 0.5042495750424958
+    },
+    {
+      "left": "equal_budget_retry",
+      "right": "selective_injection",
+      "metric": "success_at_budget",
+      "tasks": 8,
+      "left_mean": 0.859375,
+      "right_mean": 0.84375,
+      "difference": 0.015625,
+      "ci95": [
+        0.0,
+        0.046875
+      ],
+      "permutation_p_value": 1.0
+    }
+  ],
+  "bootstrap_repetitions": 10000,
+  "bootstrap_seed": 6491905887725322240
+}
