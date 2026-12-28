@@ -1,0 +1,59 @@
+{
+  "id": "spreadsheet_cleanup",
+  "version": 1,
+  "ui": {
+    "title": "整理表格",
+    "description": "清理表格的空行、重复行和格式问题，按用户要求汇总，输出新的表格和校验说明。",
+    "input_placeholder": "选择表格文件，并说明要如何整理",
+    "submit_label": "开始整理"
+  },
+  "input_slots": [
+    {
+      "id": "file",
+      "label": "表格文件",
+      "kind": "file",
+      "required": true,
+      "accepted_file_types": ["xlsx", "xls", "csv"],
+      "help": "旧版 .xls 的复杂公式和版式首版可能无法完整保留"
+    },
+    {
+      "id": "instructions",
+      "label": "整理要求",
+      "kind": "text",
+      "required": false,
+      "help": "例如：按客户汇总金额、去掉重复订单、保留原始数据"
+    }
+  ],
+  "steps": [
+    {"id": "inspect", "title": "检查表格结构"},
+    {"id": "clean", "title": "清理与整理"},
+    {"id": "summarize", "title": "生成汇总"},
+    {"id": "verify", "title": "核对结果"},
+    {"id": "deliver", "title": "生成交付物"}
+  ],
+  "tool_allowlist": [
+    "file.list",
+    "file.read",
+    "file.write",
+    "file.copy",
+    "file.hash",
+    "file.validate",
+    "csv.read",
+    "csv.write",
+    "xlsx.read",
+    "xlsx.write"
+  ],
+  "acceptance": {
+    "success_basis": "acceptance_script_passed",
+    "checks": [
+      "输出表格可打开，sheet 结构与用户要求一致",
+      "原始行数、去重数和汇总金额能互相核对",
+      "原始文件哈希未改变",
+      "交付物包含校验说明"
+    ]
+  },
+  "budget": {
+    "wall_seconds": 1800,
+    "max_attempts": 2
+  }
+}

@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod config;
+pub mod cost;
 pub mod db;
 pub mod error;
 pub mod events;

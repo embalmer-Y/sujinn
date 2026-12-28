@@ -1,0 +1,59 @@
+{
+  "name": "r0-smoke",
+  "version": "smoke-2026-12-28",
+  "description": "Smoke fixture for loader/report only; NOT the R0 40+8 main suite. Budgets are synthetic.",
+  "k": 2,
+  "arms": [
+    "no_memory",
+    "experience",
+    "equal_budget_retry",
+    "selective_injection"
+  ],
+  "tasks": [
+    {
+      "id": "doc-convert-001",
+      "family": "file_convert",
+      "title": "合并三份 PDF 为一份",
+      "prompt": "把这三份 PDF 按文件名顺序合并成一个 PDF，保留每页内容，并报告合并后的页数和来源页数。",
+      "acceptance": "输出 PDF 可打开，页数等于三个输入之和，顺序正确，来源页数报告一致。",
+      "budget_micros": 500000,
+      "kind": "main"
+    },
+    {
+      "id": "sheet-clean-001",
+      "family": "spreadsheet_cleanup",
+      "title": "按客户汇总订单",
+      "prompt": "清理 orders.csv 的空行和重复行，按客户汇总金额，输出一个新的 XLSX，并保留原始金额列。",
+      "acceptance": "XLSX 中每个客户一行，金额汇总正确，重复行已去重，原始订单仍可在另一个表查看。",
+      "budget_micros": 500000,
+      "kind": "main"
+    },
+    {
+      "id": "receipt-archive-001",
+      "family": "receipt_archive",
+      "title": "票据分类归档",
+      "prompt": "读取六张票据，按交通、餐饮、住宿分类，生成归档目录和一张明细表；不确定的票据单独标记。",
+      "acceptance": "每张票据都有归档路径和金额，分类符合可见内容，不确定项未猜测。",
+      "budget_micros": 500000,
+      "kind": "main"
+    },
+    {
+      "id": "research-brief-001",
+      "family": "research_draft",
+      "title": "三份资料整理调研简报",
+      "prompt": "根据三份资料写一份不超过 800 字的调研简报，列出三个关键结论，并为每条结论标注来源段落。",
+      "acceptance": "简报不超过 800 字，三个结论各有来源引用，没有引用不存在的段落。",
+      "budget_micros": 500000,
+      "kind": "main"
+    },
+    {
+      "id": "weekly-followup-001",
+      "family": "scheduled_followup",
+      "title": "生成每周摘要和跟进项",
+      "prompt": "根据本周记录生成一页摘要，列出三项需要用户确认的待跟进事项，并给出每项的依据。",
+      "acceptance": "摘要覆盖本周记录，三项待跟进都来自记录且有依据，没有编造事项。",
+      "budget_micros": 500000,
+      "kind": "main"
+    }
+  ]
+}

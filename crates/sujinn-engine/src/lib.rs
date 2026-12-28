@@ -1,0 +1,11 @@
+//! sujinn 引擎的领域模型。
+//!
+//! R0 先落模板 registry 和固定工具 allowlist 的任务协议；RPC/Lead/Task 等
+//! 后续从旧的 `sujinn-server` 迁入。
+
+pub mod template;
+
+pub use template::{
+    AcceptanceSpec, BudgetSpec, InputSlot, InputSlotKind, Template, TemplateRegistry, TemplateStep,
+    UiCopy,
+};

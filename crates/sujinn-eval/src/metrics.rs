@@ -1,0 +1,340 @@
+//! 评测指标：success@B、CPS@B、成本分位、pass^K 等。
+
+use std::collections::{BTreeMap, HashSet};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::{Arm, EvalRun, EvalSuite, TaskKind};
+
+/// 单个臂的统计。金额单位为 micros；CPS 是每成功任务成本。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArmMetrics {
+    pub arm: Arm,
+    pub runs: usize,
+    pub tasks: usize,
+    /// 所有任务重复次数一致时给出该次数，否则为 None。
+    pub repeats_per_task: Option<usize>,
+    pub accepted_runs: usize,
+    pub successes_at_budget: usize,
+    pub success_at_budget: f64,
+    /// 全部 run 花费 / 预算内成功 run 数；零成功为 None。
+    pub cps_at_budget_micros: Option<f64>,
+    /// 全部 run 花费 / accepted run 数；零 accepted 为 None。
+    pub cps_accepted_micros: Option<f64>,
+    pub total_cost_micros: u64,
+    pub mean_cost_micros: Option<f64>,
+    pub p50_cost_micros: Option<u64>,
+    pub p90_cost_micros: Option<u64>,
+    pub p99_cost_micros: Option<u64>,
+    pub budget_exhausted_rate: f64,
+    pub cache_hit_rate: Option<f64>,
+    pub mean_wall_ms: Option<f64>,
+    pub mean_human_min: Option<f64>,
+    pub zero_success_tasks: usize,
+    pub pass_at_1: f64,
+    pub pass_pow_k: Option<f64>,
+    pub failure_classes: BTreeMap<String, usize>,
+}
+
+impl ArmMetrics {
+    /// 只统计该 arm 的 runs；`k` 用于 pass^K，要求每个任务恰好 k 次。
+    pub fn from_runs(arm: Arm, runs: &[EvalRun], k: u32) -> Self {
+        let arm_runs: Vec<&EvalRun> = runs.iter().filter(|run| run.arm == arm).collect();
+        let run_count = arm_runs.len();
+        let mut groups: BTreeMap<&str, Vec<&EvalRun>> = BTreeMap::new();
+        for run in &arm_runs {
+            groups.entry(run.task_id.as_str()).or_default().push(run);
+        }
+
+        let accepted_runs = arm_runs.iter().filter(|run| run.accepted()).count();
+        let successes_at_budget = arm_runs
+            .iter()
+            .filter(|run| run.success_at_budget())
+            .count();
+        let total_cost_micros = arm_runs
+            .iter()
+            .map(|run| run.cost_micros)
+            .fold(0u64, u64::saturating_add);
+        let costs: Vec<u64> = arm_runs.iter().map(|run| run.cost_micros).collect();
+        let budget_exhausted = arm_runs.iter().filter(|run| run.budget_exhausted).count();
+        let failures = arm_runs
+            .iter()
+            .filter_map(|run| run.failure_class.as_deref())
+            .fold(BTreeMap::new(), |mut counts, class| {
+                *counts.entry(class.to_string()).or_insert(0) += 1;
+                counts
+            });
+
+        let repeats_per_task = groups
+            .values()
+            .map(Vec::len)
+            .next()
+            .filter(|first| groups.values().all(|group| group.len() == *first));
+        let pass_pow_k = {
+            let expected = k as usize;
+            if expected == 0
+                || groups.is_empty()
+                || groups.values().any(|group| group.len() != expected)
+            {
+                None
+            } else {
+                let fully_accepted = groups
+                    .values()
+                    .filter(|group| group.iter().all(|run| run.accepted()))
+                    .count();
+                Some(fully_accepted as f64 / groups.len() as f64)
+            }
+        };
+
+        let zero_success_tasks = groups
+            .values()
+            .filter(|group| !group.iter().any(|run| run.success_at_budget()))
+            .count();
+
+        let total_cache_read = arm_runs
+            .iter()
+            .map(|run| u128::from(run.tokens.cache_read))
+            .sum::<u128>();
+        let total_cacheable = arm_runs
+            .iter()
+            .map(|run| {
+                u128::from(run.tokens.input_uncached)
+                    + u128::from(run.tokens.cache_read)
+                    + u128::from(run.tokens.cache_write)
+            })
+            .sum::<u128>();
+
+        Self {
+            arm,
+            runs: run_count,
+            tasks: groups.len(),
+            repeats_per_task,
+            accepted_runs,
+            successes_at_budget,
+            success_at_budget: ratio(successes_at_budget, run_count),
+            cps_at_budget_micros: ratio_f64(total_cost_micros, successes_at_budget),
+            cps_accepted_micros: ratio_f64(total_cost_micros, accepted_runs),
+            total_cost_micros,
+            mean_cost_micros: ratio_f64(total_cost_micros, run_count),
+            p50_cost_micros: percentile(&costs, 0.5),
+            p90_cost_micros: percentile(&costs, 0.9),
+            p99_cost_micros: percentile(&costs, 0.99),
+            budget_exhausted_rate: ratio(budget_exhausted, run_count),
+            cache_hit_rate: if total_cacheable > 0 {
+                Some(total_cache_read as f64 / total_cacheable as f64)
+            } else {
+                None
+            },
+            mean_wall_ms: mean(arm_runs.iter().map(|run| run.wall_ms as f64), run_count),
+            mean_human_min: mean(arm_runs.iter().map(|run| run.human_min), run_count),
+            zero_success_tasks,
+            pass_at_1: ratio(accepted_runs, run_count),
+            pass_pow_k,
+            failure_classes: failures,
+        }
+    }
+}
+
+fn ratio(numerator: usize, denominator: usize) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
+fn ratio_f64(numerator: u64, denominator: usize) -> Option<f64> {
+    (denominator > 0).then_some(numerator as f64 / denominator as f64)
+}
+
+fn mean(values: impl Iterator<Item = f64>, count: usize) -> Option<f64> {
+    (count > 0).then(|| values.sum::<f64>() / count as f64)
+}
+
+/// 最近秩百分位；空集合返回 None。
+fn percentile(values: &[u64], p: f64) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let rank = ((p * sorted.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    Some(sorted[rank])
+}
+
+/// 报告；主集和边界集分开列出。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalReport {
+    pub suite: String,
+    pub suite_version: String,
+    pub k: u32,
+    pub planned_runs: u64,
+    pub all_arms: Vec<ArmMetrics>,
+    pub main_arms: Vec<ArmMetrics>,
+    pub boundary_arms: Vec<ArmMetrics>,
+}
+
+/// 校验 suite 与 runs 的归属关系，然后按 suite.arms 计算各臂指标。
+pub fn evaluate(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
+    let known_tasks: HashSet<&str> = suite.tasks.iter().map(|task| task.id.as_str()).collect();
+    let known_arms: HashSet<Arm> = suite.arms.iter().copied().collect();
+    for run in runs {
+        if !known_tasks.contains(run.task_id.as_str()) {
+            bail!("run {} references unknown task {}", run.run_id, run.task_id);
+        }
+        if !known_arms.contains(&run.arm) {
+            bail!("run {} references unknown arm {:?}", run.run_id, run.arm);
+        }
+    }
+
+    let main_ids: HashSet<&str> = suite
+        .tasks
+        .iter()
+        .filter(|task| task.kind == TaskKind::Main)
+        .map(|task| task.id.as_str())
+        .collect();
+    let boundary_ids: HashSet<&str> = suite
+        .tasks
+        .iter()
+        .filter(|task| task.kind == TaskKind::Boundary)
+        .map(|task| task.id.as_str())
+        .collect();
+    let main_runs: Vec<EvalRun> = runs
+        .iter()
+        .filter(|run| main_ids.contains(run.task_id.as_str()))
+        .cloned()
+        .collect();
+    let boundary_runs: Vec<EvalRun> = runs
+        .iter()
+        .filter(|run| boundary_ids.contains(run.task_id.as_str()))
+        .cloned()
+        .collect();
+
+    let metrics = |selected: &[EvalRun]| -> Vec<ArmMetrics> {
+        suite
+            .arms
+            .iter()
+            .map(|arm| ArmMetrics::from_runs(*arm, selected, suite.k))
+            .collect()
+    };
+    Ok(EvalReport {
+        suite: suite.name.clone(),
+        suite_version: suite.version.clone(),
+        k: suite.k,
+        planned_runs: suite.planned_runs(),
+        all_arms: metrics(runs),
+        main_arms: metrics(&main_runs),
+        boundary_arms: metrics(&boundary_runs),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use sujinn_core::cost::TokenUsage;
+
+    fn run(task: &str, arm: Arm, repeat: u32, accepted: bool, cost: u64) -> EvalRun {
+        EvalRun {
+            run_id: format!("{task}-{}-{repeat}", arm.label()),
+            task_id: task.into(),
+            family: "unit".into(),
+            arm,
+            repeat_index: repeat,
+            outcome: if accepted {
+                sujinn_core::cost::TaskOutcomeKind::Accepted
+            } else {
+                sujinn_core::cost::TaskOutcomeKind::Failed
+            },
+            success_basis: accepted.then(|| "test".to_string()),
+            cost_micros: cost,
+            budget_micros: 500,
+            tokens: TokenUsage::new(90, 10, 0, 5, 0),
+            wall_ms: 1_000,
+            human_min: 0.0,
+            budget_exhausted: false,
+            failure_class: (!accepted).then(|| "test_failed".to_string()),
+        }
+    }
+
+    fn suite() -> EvalSuite {
+        serde_json::from_value(json!({
+            "name": "metrics",
+            "version": "1",
+            "k": 2,
+            "arms": ["no_memory", "experience"],
+            "tasks": [
+                {"id": "t1", "family": "f", "title": "1", "prompt": "1", "budget_micros": 500, "kind": "main"},
+                {"id": "t2", "family": "f", "title": "2", "prompt": "2", "budget_micros": 500, "kind": "boundary"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn arm_metrics_follow_standard() {
+        let runs = vec![
+            run("t1", Arm::NoMemory, 0, true, 100),
+            run("t1", Arm::NoMemory, 1, true, 200),
+            run("t2", Arm::NoMemory, 0, true, 600),
+            run("t2", Arm::NoMemory, 1, false, 300),
+        ];
+        let metrics = ArmMetrics::from_runs(Arm::NoMemory, &runs, 2);
+        assert_eq!(metrics.runs, 4);
+        assert_eq!(metrics.tasks, 2);
+        assert_eq!(metrics.accepted_runs, 3);
+        assert_eq!(metrics.successes_at_budget, 2);
+        assert_eq!(metrics.success_at_budget, 0.5);
+        assert_eq!(metrics.cps_at_budget_micros, Some(600.0));
+        assert_eq!(metrics.cps_accepted_micros, Some(400.0));
+        assert_eq!(metrics.total_cost_micros, 1_200);
+        assert_eq!(metrics.pass_at_1, 0.75);
+        assert_eq!(metrics.pass_pow_k, Some(0.5));
+        assert_eq!(metrics.zero_success_tasks, 1);
+        assert_eq!(metrics.cache_hit_rate, Some(0.1));
+        assert_eq!(metrics.failure_classes.get("test_failed"), Some(&1));
+    }
+
+    #[test]
+    fn duplicate_or_missing_k_makes_pass_pow_k_none() {
+        let runs = vec![run("t1", Arm::NoMemory, 0, true, 100)];
+        let metrics = ArmMetrics::from_runs(Arm::NoMemory, &runs, 2);
+        assert_eq!(metrics.pass_pow_k, None);
+    }
+
+    #[test]
+    fn report_splits_main_and_boundary() {
+        let suite = suite();
+        let runs = vec![
+            run("t1", Arm::NoMemory, 0, true, 100),
+            run("t1", Arm::NoMemory, 1, true, 100),
+            run("t2", Arm::Experience, 0, true, 100),
+            run("t2", Arm::Experience, 1, true, 100),
+        ];
+        let report = evaluate(&suite, &runs).unwrap();
+        assert_eq!(report.planned_runs, 8);
+        assert_eq!(report.all_arms.len(), 2);
+        let main = report
+            .main_arms
+            .iter()
+            .find(|metrics| metrics.arm == Arm::NoMemory)
+            .unwrap();
+        assert_eq!(main.successes_at_budget, 2);
+        let boundary = report
+            .boundary_arms
+            .iter()
+            .find(|metrics| metrics.arm == Arm::Experience)
+            .unwrap();
+        assert_eq!(boundary.successes_at_budget, 2);
+    }
+
+    #[test]
+    fn unknown_runs_are_rejected() {
+        let suite = suite();
+        let runs = vec![run("missing", Arm::NoMemory, 0, true, 100)];
+        assert!(evaluate(&suite, &runs).is_err());
+    }
+}

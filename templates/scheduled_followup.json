@@ -1,0 +1,62 @@
+{
+  "id": "scheduled_followup",
+  "version": 1,
+  "ui": {
+    "title": "摘要与跟进",
+    "description": "从用户提供的记录生成摘要和待跟进事项；可由 App 定时触发，不自动对外发送。",
+    "input_placeholder": "选择记录文件，或说明摘要范围和跟进要求",
+    "submit_label": "生成摘要"
+  },
+  "input_slots": [
+    {
+      "id": "files",
+      "label": "记录文件",
+      "kind": "file",
+      "required": true,
+      "multiple": true,
+      "accepted_file_types": ["pdf", "docx", "xlsx", "csv", "md", "txt"],
+      "help": "只读这些记录，不访问通讯录/短信/邮件"
+    },
+    {
+      "id": "instructions",
+      "label": "跟进要求",
+      "kind": "text",
+      "required": false,
+      "help": "例如：列出三项需要我确认的事项"
+    }
+  ],
+  "steps": [
+    {"id": "gather", "title": "收集记录"},
+    {"id": "summarize", "title": "生成摘要"},
+    {"id": "followup", "title": "列出待跟进事项"},
+    {"id": "verify", "title": "核对依据"},
+    {"id": "deliver", "title": "生成交付物"}
+  ],
+  "tool_allowlist": [
+    "file.list",
+    "file.read",
+    "file.write",
+    "file.copy",
+    "file.hash",
+    "file.validate",
+    "pdf.read",
+    "docx.read",
+    "xlsx.read",
+    "csv.read",
+    "markdown.read",
+    "markdown.write"
+  ],
+  "acceptance": {
+    "success_basis": "acceptance_script_passed",
+    "checks": [
+      "摘要只使用用户提供的记录，不编造事实",
+      "每个待跟进事项都带一条依据",
+      "不自动发送、发布或上传",
+      "按用户要求的范围和条数交付"
+    ]
+  },
+  "budget": {
+    "wall_seconds": 1800,
+    "max_attempts": 2
+  }
+}

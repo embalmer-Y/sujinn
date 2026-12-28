@@ -2674,6 +2674,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "subtle",
@@ -2683,6 +2684,28 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "sujinn-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sujinn-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "serde",
+ "serde_json",
+ "sujinn-core",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,71 @@
+{
+  "id": "file_convert",
+  "version": 1,
+  "ui": {
+    "title": "转换文件",
+    "description": "把手机里的文档在 PDF、Word、Excel、PPT、CSV 和 Markdown 等格式之间转换；原文件保持只读。",
+    "input_placeholder": "选择要转换的文件和目标格式",
+    "submit_label": "开始转换"
+  },
+  "input_slots": [
+    {
+      "id": "files",
+      "label": "要转换的文件",
+      "kind": "file",
+      "required": true,
+      "multiple": true,
+      "accepted_file_types": ["pdf", "docx", "xlsx", "pptx", "csv", "md", "txt"],
+      "help": "一次可以加入多个文件；大文件会先复制到任务 staging"
+    },
+    {
+      "id": "target_format",
+      "label": "目标格式",
+      "kind": "choice",
+      "required": true,
+      "choices": ["pdf", "docx", "xlsx", "pptx", "csv", "md", "txt"]
+    }
+  ],
+  "steps": [
+    {"id": "inventory", "title": "清点输入文件"},
+    {"id": "convert", "title": "转换与整理"},
+    {"id": "verify", "title": "检查输出"},
+    {"id": "deliver", "title": "生成交付物"}
+  ],
+  "tool_allowlist": [
+    "file.list",
+    "file.read",
+    "file.write",
+    "file.copy",
+    "file.hash",
+    "file.validate",
+    "document.convert",
+    "pdf.read",
+    "pdf.write",
+    "pdf.merge",
+    "pdf.render",
+    "docx.read",
+    "docx.write",
+    "xlsx.read",
+    "xlsx.write",
+    "pptx.read",
+    "pptx.write",
+    "csv.read",
+    "csv.write",
+    "markdown.read",
+    "markdown.write",
+    "ocr.rapid"
+  ],
+  "acceptance": {
+    "success_basis": "acceptance_script_passed",
+    "checks": [
+      "每个输出文件都能被对应的解析器打开",
+      "输出数量与目标格式符合用户选择",
+      "原文件哈希未改变",
+      "生成交付清单，记录输入、输出和格式"
+    ]
+  },
+  "budget": {
+    "wall_seconds": 1800,
+    "max_attempts": 2
+  }
+}

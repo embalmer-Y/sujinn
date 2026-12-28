@@ -357,6 +357,7 @@ sujinn/
   runtime/               rootfs 构建、tawcroot 集成、版本槽
   cloud/                 Rust 控制面/模型网关
   services/              可选 CLI 服务目录清单、适配器配置、许可证链接（禁止第三方 CLI 代码/二进制）
+  templates/             5 类任务模板 JSON（输入槽/步骤/工具 allowlist/验收/预算/UI）
   eval/                  任务集、验收脚本、fixtures
   web/                   仅开发/调试看板（不随 App 发布）
   docs/

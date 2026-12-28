@@ -8,6 +8,8 @@ members = [
   "crates/sujinn-server",
   "crates/sujinn-mcp",
   "crates/sujinn-cli",
+  "crates/sujinn-eval",
+  "crates/sujinn-engine",
 ]
 
 [workspace.package]

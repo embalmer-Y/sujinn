@@ -1,0 +1,70 @@
+{
+  "id": "research_draft",
+  "version": 1,
+  "ui": {
+    "title": "资料调研成稿",
+    "description": "阅读用户提供的资料，按问题整理成调研简报，并为结论标注来源。",
+    "input_placeholder": "选择资料文件并说明要调研的问题",
+    "submit_label": "开始整理"
+  },
+  "input_slots": [
+    {
+      "id": "files",
+      "label": "资料文件",
+      "kind": "file",
+      "required": true,
+      "multiple": true,
+      "accepted_file_types": ["pdf", "docx", "md", "txt"],
+      "help": "先读用户文件；需要外部资料时走受控抓取"
+    },
+    {
+      "id": "question",
+      "label": "调研问题",
+      "kind": "text",
+      "required": true,
+      "help": "例如：这段材料的关键结论和风险是什么"
+    },
+    {
+      "id": "format",
+      "label": "交付格式",
+      "kind": "choice",
+      "required": false,
+      "choices": ["md", "docx"]
+    }
+  ],
+  "steps": [
+    {"id": "ingest", "title": "读取与切分资料"},
+    {"id": "extract", "title": "提取证据和结论"},
+    {"id": "draft", "title": "撰写简报"},
+    {"id": "cite", "title": "补齐来源"},
+    {"id": "verify", "title": "核对引用与结论"},
+    {"id": "deliver", "title": "生成交付物"}
+  ],
+  "tool_allowlist": [
+    "file.list",
+    "file.read",
+    "file.write",
+    "file.copy",
+    "file.hash",
+    "file.validate",
+    "pdf.read",
+    "docx.read",
+    "markdown.read",
+    "markdown.write",
+    "web.search",
+    "web.fetch"
+  ],
+  "acceptance": {
+    "success_basis": "acceptance_script_passed",
+    "checks": [
+      "每条结论都能追溯到用户资料或已记录的网页来源",
+      "不引用不存在的段落或链接",
+      "没有把推测写成确定的引用",
+      "按要求的格式和长度交付"
+    ]
+  },
+  "budget": {
+    "wall_seconds": 1800,
+    "max_attempts": 2
+  }
+}

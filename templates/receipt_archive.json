@@ -1,0 +1,63 @@
+{
+  "id": "receipt_archive",
+  "version": 1,
+  "ui": {
+    "title": "票据归档",
+    "description": "识别票据中的日期、金额和类别，按类别归档并生成明细表；不确定的项目单独标记。",
+    "input_placeholder": "选择票据图片或 PDF，可以补充期间或分类要求",
+    "submit_label": "开始归档"
+  },
+  "input_slots": [
+    {
+      "id": "files",
+      "label": "票据文件",
+      "kind": "file",
+      "required": true,
+      "multiple": true,
+      "accepted_file_types": ["jpg", "jpeg", "png", "pdf", "webp"],
+      "help": "图片走 OCR；PDF 优先读取文本层"
+    },
+    {
+      "id": "period",
+      "label": "期间",
+      "kind": "text",
+      "required": false,
+      "help": "例如：2026 年 10 月；留空按文件中的日期"
+    }
+  ],
+  "steps": [
+    {"id": "read", "title": "读取票据内容"},
+    {"id": "classify", "title": "识别与分类"},
+    {"id": "archive", "title": "归档与生成明细表"},
+    {"id": "verify", "title": "核对票据与明细"},
+    {"id": "deliver", "title": "生成交付物"}
+  ],
+  "tool_allowlist": [
+    "file.list",
+    "file.read",
+    "file.copy",
+    "file.write",
+    "file.hash",
+    "file.validate",
+    "pdf.read",
+    "pdf.render",
+    "ocr.rapid",
+    "csv.write",
+    "xlsx.write",
+    "archive.create"
+  ],
+  "acceptance": {
+    "success_basis": "acceptance_script_passed",
+    "checks": [
+      "每张票据都有唯一归档路径和可追溯来源",
+      "金额、日期和类别来自票据可见内容或明确标记为不确定",
+      "不把 OCR 推测当成确定值",
+      "原始文件哈希未改变",
+      "归档目录和明细表能互相核对"
+    ]
+  },
+  "budget": {
+    "wall_seconds": 1800,
+    "max_attempts": 2
+  }
+}
