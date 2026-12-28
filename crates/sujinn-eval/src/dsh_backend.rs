@@ -156,6 +156,9 @@ pub struct DshEvalBackend {
     experience: Option<Arc<ExperienceBank>>,
     tools_mcp: Option<PathBuf>,
     python_tools: Option<PathBuf>,
+    web_allow_hosts: Vec<String>,
+    web_search_url: Option<String>,
+    web_search_key_env: Option<String>,
     fixture_root: Option<PathBuf>,
     timeout: Duration,
     http: reqwest::Client,
@@ -190,6 +193,9 @@ impl DshEvalBackend {
             experience: None,
             tools_mcp: None,
             python_tools: None,
+            web_allow_hosts: Vec::new(),
+            web_search_url: None,
+            web_search_key_env: None,
             fixture_root: None,
             timeout: Duration::from_secs(600),
             http,
@@ -233,6 +239,19 @@ impl DshEvalBackend {
     /// 夹具根目录；task.fixture_dir 下的文件会复制到每次 run 的 workspace。
     pub fn with_fixture_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.fixture_root = Some(root.into());
+        self
+    }
+
+    /// 给 Worker 的固定工具 MCP 透传 Web allowlist 和受控搜索端点。
+    pub fn with_web_access(
+        mut self,
+        allow_hosts: Vec<String>,
+        search_url: Option<String>,
+        search_key_env: Option<String>,
+    ) -> Self {
+        self.web_allow_hosts = allow_hosts;
+        self.web_search_url = search_url;
+        self.web_search_key_env = search_key_env;
         self
     }
 
@@ -312,6 +331,18 @@ impl EvalBackend for DshEvalBackend {
                     })?;
                     args.push("--python-tools".into());
                     args.push(script.display().to_string());
+                }
+                for host in &self.web_allow_hosts {
+                    args.push("--web-allow-host".into());
+                    args.push(host.clone());
+                }
+                if let Some(url) = &self.web_search_url {
+                    args.push("--web-search-url".into());
+                    args.push(url.clone());
+                }
+                if let Some(env) = &self.web_search_key_env {
+                    args.push("--web-search-key-env".into());
+                    args.push(env.clone());
                 }
                 vec![McpServerConfig::Stdio {
                     name: "sujinn-tools".into(),
@@ -608,6 +639,7 @@ mod tests {
     struct ScriptedAdapter {
         outcomes: Mutex<VecDeque<FakeOutcome>>,
         prompts: Mutex<Vec<String>>,
+        mcp_servers: Mutex<Vec<Vec<McpServerConfig>>>,
     }
 
     impl ScriptedAdapter {
@@ -615,6 +647,7 @@ mod tests {
             Self {
                 outcomes: Mutex::new(outcomes.into_iter().collect()),
                 prompts: Mutex::new(Vec::new()),
+                mcp_servers: Mutex::new(Vec::new()),
             }
         }
     }
@@ -636,6 +669,7 @@ mod tests {
 
         async fn start(&self, request: WorkerRequest) -> Result<WorkerHandle> {
             self.prompts.lock().unwrap().push(request.prompt);
+            self.mcp_servers.lock().unwrap().push(request.mcp_servers);
             let outcome = self
                 .outcomes
                 .lock()
@@ -834,6 +868,28 @@ mod tests {
         assert_eq!(output.tokens.output_text, 200);
         assert!(output.budget_exhausted);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_allowlist_is_passed_to_the_tool_mcp() {
+        let (dir, adapter, backend) = scripted_backend(vec![]);
+        let fake_mcp = dir.path().join("sujinn-tools-mcp");
+        std::fs::write(&fake_mcp, "#!/bin/sh\n").unwrap();
+        let backend = backend.with_tool_mcp(fake_mcp, None).with_web_access(
+            vec!["example.com".into()],
+            Some("https://search.example.com/q".into()),
+            Some("SEARCH_KEY".into()),
+        );
+        backend.run(scripted_request(Arm::NoMemory)).await.unwrap();
+        let servers = adapter.mcp_servers.lock().unwrap().remove(0);
+        let McpServerConfig::Stdio { args, .. } = &servers[0];
+        let pairs: Vec<(&str, &str)> = args
+            .chunks(2)
+            .filter_map(|chunk| Some((chunk.first()?.as_str(), chunk.get(1)?.as_str())))
+            .collect();
+        assert!(pairs.contains(&("--web-allow-host", "example.com")));
+        assert!(pairs.contains(&("--web-search-url", "https://search.example.com/q")));
+        assert!(pairs.contains(&("--web-search-key-env", "SEARCH_KEY")));
     }
 
     #[tokio::test]

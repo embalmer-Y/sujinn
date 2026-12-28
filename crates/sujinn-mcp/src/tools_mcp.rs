@@ -13,7 +13,7 @@ use rmcp::model::{ErrorData, JsonObject, ServerCapabilities, ServerConfig};
 use rmcp::transport::stdio;
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
-use sujinn_engine::Toolbox;
+use sujinn_engine::{Toolbox, WebConfig};
 
 #[derive(Debug, Parser)]
 #[command(name = "sujinn-tools-mcp", version, about = "sujinn 固定工具 MCP")]
@@ -27,6 +27,15 @@ struct Cli {
     /// 允许 destructive 操作（开发/评测用；生产由 engine 审批替代）
     #[arg(long, default_value_t = false)]
     allow_destructive: bool,
+    /// Web allowlist 主机/域名（可重复）；不传时 web.fetch/web.search 不可用
+    #[arg(long = "web-allow-host")]
+    web_allow_hosts: Vec<String>,
+    /// 受控搜索端点（需在 allowlist 内；省略则只启用 web.fetch）
+    #[arg(long)]
+    web_search_url: Option<String>,
+    /// 保存搜索 API key 的环境变量名
+    #[arg(long)]
+    web_search_key_env: Option<String>,
 }
 
 #[derive(Clone)]
@@ -196,6 +205,25 @@ fn pdf_render_schema() -> Arc<JsonObject> {
             "scale": {"type": "number"}
         },
         "required": ["path", "output_dir"]
+    }))
+}
+
+fn web_fetch_schema() -> Arc<JsonObject> {
+    schema(json!({
+        "type": "object",
+        "properties": {"url": {"type": "string", "description": "allowlist 内的 HTTPS URL"}},
+        "required": ["url"]
+    }))
+}
+
+fn web_search_schema() -> Arc<JsonObject> {
+    schema(json!({
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "count": {"type": "integer", "minimum": 1, "maximum": 10}
+        },
+        "required": ["query"]
     }))
 }
 
@@ -520,6 +548,30 @@ impl FixedTools {
     ) -> Result<Json<Value>, ErrorData> {
         self.call_toolbox("ocr.rapid", args).await
     }
+
+    #[tool(
+        name = "web_fetch",
+        description = "抓取 allowlist 内的 HTTPS 页面并返回正文。参数：{\"url\":\"https://...\"}。",
+        input_schema = web_fetch_schema()
+    )]
+    async fn web_fetch(
+        &self,
+        Parameters(args): Parameters<Value>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call_toolbox("web.fetch", args).await
+    }
+
+    #[tool(
+        name = "web_search",
+        description = "用受控端点检索网页。参数：{\"query\":\"...\",\"count\":5}。",
+        input_schema = web_search_schema()
+    )]
+    async fn web_search(
+        &self,
+        Parameters(args): Parameters<Value>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call_toolbox("web.search", args).await
+    }
 }
 
 #[tool_handler]
@@ -542,6 +594,13 @@ async fn main() -> anyhow::Result<()> {
     let mut toolbox = Toolbox::new(&cli.root)?;
     if let Some(script) = cli.python_tools {
         toolbox = toolbox.with_python_tools(script);
+    }
+    if !cli.web_allow_hosts.is_empty() || cli.web_search_url.is_some() {
+        let mut config = WebConfig::new(cli.web_allow_hosts)?;
+        if let Some(endpoint) = cli.web_search_url {
+            config = config.with_search(&endpoint, cli.web_search_key_env.as_deref())?;
+        }
+        toolbox = toolbox.with_web(config);
     }
     let server = FixedTools {
         toolbox: Arc::new(toolbox),
@@ -590,6 +649,8 @@ mod tests {
             "pdf_render",
             "document_convert",
             "ocr_rapid",
+            "web_fetch",
+            "web_search",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),

@@ -5,6 +5,7 @@
 
 pub mod template;
 pub mod tools;
+pub mod web;
 
 pub use template::{
     AcceptanceSpec, BudgetSpec, InputSlot, InputSlotKind, Template, TemplateRegistry, TemplateStep,
@@ -13,3 +14,4 @@ pub use template::{
 pub use tools::{
     ApprovalPolicy, PYTHON_TOOL_IDS, TOOL_SPECS, ToolError, ToolLimits, ToolSpec, Toolbox,
 };
+pub use web::{WebConfig, WebTools};

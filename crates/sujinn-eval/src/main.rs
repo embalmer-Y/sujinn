@@ -64,6 +64,15 @@ struct RunArgs {
     /// B/D 臂的冻结经验库 JSON；选择了 B 或 D 臂时必须提供
     #[arg(long)]
     experience: Option<PathBuf>,
+    /// Web allowlist 主机/域名（可重复）；省略时 Worker 的 web.search/web.fetch 不可用
+    #[arg(long = "web-allow-host")]
+    web_allow_hosts: Vec<String>,
+    /// 受控搜索端点（需在 allowlist 内；省略时只启用 web.fetch）
+    #[arg(long)]
+    web_search_url: Option<String>,
+    /// 保存搜索 API key 的环境变量名
+    #[arg(long)]
+    web_search_key_env: Option<String>,
     /// dsh 可执行文件；省略时使用 SUJINN_DSH_BIN 或 PATH 中的 dsh
     #[arg(long)]
     dsh_bin: Option<PathBuf>,
@@ -196,6 +205,9 @@ async fn run(args: RunArgs) -> Result<()> {
     {
         bail!("arms B (experience) and D (selective_injection) require --experience <bank.json>");
     }
+    if args.web_search_url.is_some() && args.web_allow_hosts.is_empty() {
+        bail!("--web-search-url requires at least one --web-allow-host");
+    }
     let experience_meta = experience.as_ref().map(|(path, bank)| {
         serde_json::json!({
             "path": path,
@@ -253,6 +265,11 @@ async fn run(args: RunArgs) -> Result<()> {
     .with_gateway(gateway_url.clone())
     .with_fixture_root(fixture_root.clone())
     .with_tool_mcp(tools_mcp.clone(), Some(python_tools.clone()))
+    .with_web_access(
+        args.web_allow_hosts.clone(),
+        args.web_search_url.clone(),
+        args.web_search_key_env.clone(),
+    )
     .with_price(PriceConfig {
         provider: args.provider.clone(),
         model: args.model.clone(),
@@ -287,6 +304,11 @@ async fn run(args: RunArgs) -> Result<()> {
         "tools_mcp": tools_mcp,
         "python_tools": python_tools,
         "experience": experience_meta,
+        "web": {
+            "allow_hosts": args.web_allow_hosts,
+            "search_url": args.web_search_url,
+            "search_key_env": args.web_search_key_env,
+        },
         "started_at": started_at,
         "finished_at": null,
         "status": "running",
@@ -378,6 +400,11 @@ async fn run(args: RunArgs) -> Result<()> {
         "tools_mcp": tools_mcp,
         "python_tools": python_tools,
         "experience": experience_meta,
+        "web": {
+            "allow_hosts": args.web_allow_hosts,
+            "search_url": args.web_search_url,
+            "search_key_env": args.web_search_key_env,
+        },
         "started_at": started_at,
         "finished_at": now_seconds(),
         "status": "completed",

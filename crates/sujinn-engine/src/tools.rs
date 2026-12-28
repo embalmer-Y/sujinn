@@ -6,8 +6,9 @@
 //! - 创建新文件/复制到新路径不需要审批；覆盖、移动、删除必须显式审批；
 //! - 大小、深度、条目数有上限。
 //!
-//! 文档/表格/OCR 工具通过 Python 子进程桥接；Web 工具待实现。
-//! 工具面统一为可测试、可供 MCP 适配层调用的 JSON 接口。
+//! 文档/表格/OCR 工具通过 Python 子进程桥接；Web 工具走本地 allowlist 策略
+//! （原生网络代理后续接入）。工具面统一为可测试、可供 MCP 适配层调用的
+//! JSON 接口。
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -188,6 +189,16 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         description: "用本地 OCR 识别 staging 内图片，返回文字、置信度和坐标",
         approval: ApprovalPolicy::Never,
     },
+    ToolSpec {
+        id: "web.search",
+        description: "通过配置的受控搜索端点检索网页，结果限于 allowlist 主机",
+        approval: ApprovalPolicy::Never,
+    },
+    ToolSpec {
+        id: "web.fetch",
+        description: "抓取 allowlist 主机上的 HTTPS 文本页面，返回提取后的正文",
+        approval: ApprovalPolicy::Never,
+    },
 ];
 
 /// 需要 Python 文档工具运行时的工具 id。
@@ -237,6 +248,7 @@ pub struct Toolbox {
     root: PathBuf,
     limits: ToolLimits,
     python: Option<PythonRunner>,
+    web: Option<crate::web::WebTools>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +278,18 @@ struct WriteArgs {
 struct CopyArgs {
     from: String,
     to: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebFetchArgs {
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebSearchArgs {
+    query: String,
+    #[serde(default)]
+    count: Option<usize>,
 }
 
 fn root_path() -> String {
@@ -399,6 +423,7 @@ impl Toolbox {
             root,
             limits: ToolLimits::default(),
             python: None,
+            web: None,
         })
     }
 
@@ -410,6 +435,12 @@ impl Toolbox {
     /// 配置 Python 文档工具脚本；未配置时文档工具返回不可用。
     pub fn with_python_tools(mut self, script: impl Into<PathBuf>) -> Self {
         self.python = Some(PythonRunner::new(script.into()));
+        self
+    }
+
+    /// 配置受控 Web 访问；未调用时 web.fetch/web.search 不可用。
+    pub fn with_web(mut self, config: crate::web::WebConfig) -> Self {
+        self.web = Some(crate::web::WebTools::new(config));
         self
     }
 
@@ -462,6 +493,24 @@ impl Toolbox {
             "markdown.write" => {
                 let args: WriteArgs = serde_json::from_value(args)?;
                 self.write(&args.path, args.content.as_bytes(), approved)
+            }
+            "web.fetch" => {
+                let args: WebFetchArgs = serde_json::from_value(args)?;
+                self.web
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ToolError::Unavailable("web tools are not configured for this task".into())
+                    })?
+                    .fetch(&args.url)
+            }
+            "web.search" => {
+                let args: WebSearchArgs = serde_json::from_value(args)?;
+                self.web
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ToolError::Unavailable("web tools are not configured for this task".into())
+                    })?
+                    .search(&args.query, args.count)
             }
             other if PYTHON_TOOL_IDS.contains(&other) => {
                 let runner = self.python.as_ref().ok_or_else(|| {
