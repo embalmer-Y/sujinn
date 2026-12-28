@@ -2,6 +2,7 @@
 
 > 日期：2026-12-28（Asia/Shanghai）。适用：sujinn（手机本地单主 Bot、任务导向）。性质：草案，待产品/工程确认后再改代码。
 > 依据：`docs/research/cost-eval-academic.md`、`cost-eval-observability.md`、`cost-eval-pricing.md`、`cost-eval-china.md`、`cost-eval-device.md`；以及此前的 `deep-00-synthesis.md`。
+> 修订：2026-12-28 修正 ACP 用量口径——DSH ACP 只上报 `used/size`，不是 input/output/cache/reasoning 累计用量；v2 成本以云模型网关的按任务令牌用量为准。
 > 一句话：**任务的价值单位是「被独立验收的成功任务」；成本的主数字是「每成功任务成本（CPS）」，同时必须报告「固定预算成功率（success@B）」；任何成本比较都要在同一模型、同一价格快照、同一预算、同一任务集和任务级统计下进行。**
 
 ## 0. 一页结论
@@ -13,7 +14,7 @@
 3. **三本账分开**：任务/用量账（工程）、订单/支付账（财务）、结果/验收账（产品）；`success` 只由验收事件产生，不由模型自报。
 4. **三个 scope 分开**：`product`（产品运行）、`memory_build`（记忆构建/维护）、`eval`（评测/评委）。默认 CPS 只算 product；另报含 `memory_build` 的全摊口径；eval 单列预算。
 5. **成本是向量**：¥、token、墙钟、人工分钟、设备电量/CPU/内存/热、存储/网络。v1 以**钱**为主预算（因为 sujinn 首版以云模型为主），墙钟/电量/重试为 guardrail；纯本地任务改用时间/电量为主预算，并预先声明。
-6. **Token 必须归一成互斥桶**：`input_uncached`、`cache_read`、`cache_write`、`output_text`、`reasoning`；`total` 为五者之和。不能把供应商的「input 含缓存 / output 含推理」直接相加；当前 ACP 已提供这些字段，但 sujinn 只取了 `total_tokens`。
+6. **Token 必须归一成互斥桶**：`input_uncached`、`cache_read`、`cache_write`、`output_text`、`reasoning`；`total` 为五者之和。不能把供应商的「input 含缓存 / output 含推理」直接相加。**DSH 的 ACP 当前只上报 `used/size`（上下文占用），不上报分项累计用量**；v2 设计用云模型网关的按任务令牌用量作为成本来源，不把 ACP 的 `used` 当总 token。
 7. **价格表必须自持**：币种 CNY、微元整数（1 元 = 1,000,000 micros）、模型版本、生效日期、峰谷/缓存价、缓存写/存储；历史成本按当时价格固化，不用今天的价格重算。OTel GenAI 目前只有 token 约定、没有成本标准。
 8. **行业现状**：Fin、HubSpot、Zendesk 等在做「按结果」定价（如 $0.99/outcome），但判定规则由厂商合同定义；FinOps 的 TCA/VEST 提供全成本框架；中国云平台账单只能到 API Key/空间/项目/成员，几乎没有「按成功任务」计费；Android 没有「每任务能耗」标准。**没有现成平台可以直接给 sujinn 一套「每成功任务成本」**，必须自建。
 9. **评测规模**：40 个主任务 × 8 次 × 4 臂 = 1,280 次运行，约能检出 11pp；要检出 10pp 用 50×8（约 1,600 次）。只有 40×5 时只对 ≥14pp 下结论。任务级配对 bootstrap + 置信区间，不做单 seed 比较。
@@ -253,8 +254,8 @@ V_run = (¥, token_in, token_out, cache_read, cache_write, reasoning,
 
 | 现状 | 位置/事实 | 标准要求 |
 | --- | --- | --- |
-| 只存 token 总量 | `attempts.tokens`；`orchestrator.rs:3676` 用 `MAX(tokens)` | 分项桶 + 每次调用事件；停止用 `MAX(tokens)` 当预算依据 |
-| ACP 分项被丢弃 | `dsh.rs:427` 只取 `total_tokens`；ACP 实际有 `input/output/thought/cache_read/cache_write` 字段 | 透传并保留全字段；Lead 也透传 |
+| 只存 token 总量 | `attempts.tokens`；`orchestrator.rs:3676` 用 `MAX(tokens)`；`dsh.rs:427` 取 ACP 的 `used`（上下文占用）作为 tokens | 分项桶 + 每次调用事件；停止用 `MAX(tokens)` 当预算依据 |
+| 模型用量拿不到分项 | DSH ACP 只上报 `used/size`，不上报 input/output/cache/reasoning；Lead 还丢弃 Usage | 成本改用云模型网关的按任务令牌用量记录；BYOK/本地模型后续再加 DSH token-meter 插件与原生代理 |
 | Lead 用量未计 | `lead.rs:396` `WorkerEvent::Usage { .. } => {}` | 记 `usage.recorded`（`scope=product`，`kind=llm`） |
 | 记忆整合未计 | headless DSH 调用未记录 | `scope=memory_build` |
 | 预算只有 token | `budget.task_tokens`/`budget.daily_tokens`，默认 0 | 增加 `budget.task_cost_micros`/`budget.daily_cost_micros`；token 保留为兜底 |
@@ -324,7 +325,7 @@ V_run = (¥, token_in, token_out, cache_read, cache_write, reasoning,
 ## 9. 实施顺序与完成定义
 
 1. **第 1 周**：确认本标准与三个决策（成功口径、主预算、设备折旧口径）；冻结价格表；确定 40+8 任务与验收脚本；建基线（无记忆 p0、步数、缓存、成本、电量）。
-2. **第 2–3 周**：实现 `usage.recorded` / `task.outcome`；适配器透传 ACP 分项；Lead 与记忆整合计费；新增成本预算；成本/成功率视图；负控制测试。
+2. **第 2–3 周**：实现 `usage.recorded` / `task.outcome`；从云模型网关按任务令牌拉取 usage；Lead 与记忆整合计费；新增成本预算；成本/成功率视图；负控制测试。
 3. **第 4–6 周**：跑 40×8（或 50×8）四臂；按 §6 报告；决定记忆/模板/路由。
 4. **第 7–8 周**：设备侧真机测试（电量/热/后台/恢复）；价格与退款压力测试；合规/评测成本复核。
 5. **可选**：Langfuse 自托管在开发机做人类看板；不接入手机生产路径。

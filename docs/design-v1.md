@@ -1,5 +1,7 @@
 # sujinn 设计文档 v1（Rust，server/client 分离）
 
+> **已被 [design-v2.md](design-v2.md) 取代（2026-12-28）**：产品方向改为 Android 手机 App，服务端跑在手机里，只暴露一个主 Bot；本文保留为 v1 的历史实现与调研记录。
+>
 > 修订记录
 > - 2026-12-25 初稿：Node 单进程 + 内嵌聊天页。
 > - 2026-12-25 修订：改用 Rust；server/client 分离与服务器部署；明确复用 Orca 与 KiroCrew 的范围和标注方式；DSH 接入改为 ACP。

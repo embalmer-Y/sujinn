@@ -1,5 +1,7 @@
 # sujinn
 
+> **v2 方向（2026-12-28）**：Android 手机里的单主 Bot 任务助理；执行和文件留在手机，云端只做账号/订阅/模型网关。新架构见 [docs/design-v2.md](docs/design-v2.md)，任务成本标准见 [docs/eval-standard-v1.md](docs/eval-standard-v1.md)。下面 M0–M6 是 v1（多 Bot 服务器）的历史实现。
+
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 
 - 设计文档：[docs/design-v1.md](docs/design-v1.md)
