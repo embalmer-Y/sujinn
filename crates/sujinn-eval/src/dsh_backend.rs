@@ -286,8 +286,14 @@ impl EvalBackend for DshEvalBackend {
         let token = format!("eval-{}", Uuid::new_v4().simple());
         let mcp_servers = match &self.tools_mcp {
             Some(command) => {
+                let command = fs::canonicalize(command).with_context(|| {
+                    format!("resolve tools MCP executable {}", command.display())
+                })?;
                 let mut args = vec!["--root".to_string(), workspace.display().to_string()];
                 if let Some(script) = &self.python_tools {
+                    let script = fs::canonicalize(script).with_context(|| {
+                        format!("resolve Python tools script {}", script.display())
+                    })?;
                     args.push("--python-tools".into());
                     args.push(script.display().to_string());
                 }

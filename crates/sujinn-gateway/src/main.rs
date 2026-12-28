@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use sujinn_gateway::{GatewayConfig, GatewayState, UsageLedger, router};
+use sujinn_gateway::{GatewayConfig, GatewayState, MockToolCall, UsageLedger, router};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -23,6 +23,12 @@ struct Cli {
     /// 用量 SQLite 文件；默认 gateway-usage.db
     #[arg(long, default_value = "gateway-usage.db")]
     usage_db: PathBuf,
+    /// mock 模式：第一次请求返回这个工具调用名（集成测试/联调用）
+    #[arg(long)]
+    mock_tool_name: Option<String>,
+    /// mock 模式：工具调用的 JSON 参数
+    #[arg(long)]
+    mock_tool_args: Option<String>,
 }
 
 #[tokio::main]
@@ -33,13 +39,21 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let ledger = UsageLedger::open(&cli.usage_db)?;
     let upstream_api_key = std::env::var("SUJINN_GATEWAY_UPSTREAM_KEY").ok();
+    let mock_tool_call = match (cli.mock_tool_name, cli.mock_tool_args) {
+        (Some(name), Some(arguments)) => Some(MockToolCall {
+            name,
+            arguments: serde_json::from_str(&arguments)?,
+        }),
+        (None, None) => None,
+        _ => anyhow::bail!("--mock-tool-name and --mock-tool-args must be passed together"),
+    };
     let state = GatewayState::new(
         GatewayConfig {
             model: cli.model,
             mock_reply: cli.mock_reply,
             upstream_base_url: cli.upstream_url,
             upstream_api_key,
-            mock_tool_call: None,
+            mock_tool_call,
         },
         ledger,
     )?;

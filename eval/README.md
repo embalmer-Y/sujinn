@@ -15,4 +15,33 @@ python3 eval/test_acceptance.py
 cargo run -p sujinn-eval -- validate eval/suites/r0-main.json
 ```
 
+执行一次评测（把任务→臂→重复串起来，DSH 通过开发网关调用模型）：
+
+```bash
+cargo build -p sujinn-eval -p sujinn-gateway -p sujinn-mcp
+
+# 先启动开发网关（生产 R0 请换成真实模型/真实价格表）
+./target/debug/sujinn-gateway \
+  --listen 127.0.0.1:8787 --usage-db /tmp/sujinn-gateway.db
+
+# 完整矩阵（必须提供真实价格表；dev-zero 只能用于流程联调）
+./target/debug/sujinn-eval run eval/suites/r0-main.json \
+  --out eval/runs/2026-12-28 \
+  --gateway-url http://127.0.0.1:8787 \
+  --price-file eval/prices/dev-zero.json \
+  --provider sujinn-gateway --model sujinn-dev
+```
+
+smoke 子集示例：
+
+```bash
+./target/debug/sujinn-eval run eval/suites/r0-main.json \
+  --out /tmp/sujinn-smoke \
+  --gateway-url http://127.0.0.1:8787 \
+  --price-file eval/prices/dev-zero.json \
+  --task fc01-merge-pdfs --arm A --k 1
+```
+
+`runs.jsonl` 每次 run 追加写入并 flush；`report.json` 由 `sujinn-eval report` 同一套统计生成；`meta.json` 记录模型、网关、价格表、夹具/验收目录和完成状态。`run` 默认单并发、顺序执行，`--task/--arm/--k` 只用于 smoke 或调试，R0 正式报告不得使用过滤后的结果。
+
 任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。

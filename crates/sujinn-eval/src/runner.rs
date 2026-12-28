@@ -85,35 +85,40 @@ impl<B: EvalBackend> EvalRunner<B> {
         let requests = Self::plan(suite);
         let mut runs = Vec::with_capacity(requests.len());
         for request in requests {
-            let run_id = request.run_id.clone();
-            let task_id = request.task.id.clone();
-            let family = request.task.family.clone();
-            let arm = request.arm;
-            let repeat_index = request.repeat_index;
-            let budget_micros = request.task.budget_micros;
-            let output = self
-                .backend
-                .run(request)
-                .await
-                .with_context(|| format!("backend failed for run {run_id}"))?;
-            runs.push(EvalRun {
-                run_id,
-                task_id,
-                family,
-                arm,
-                repeat_index,
-                outcome: output.outcome,
-                success_basis: output.success_basis,
-                cost_micros: output.cost_micros,
-                budget_micros,
-                tokens: output.tokens,
-                wall_ms: output.wall_ms,
-                human_min: output.human_min,
-                budget_exhausted: output.budget_exhausted,
-                failure_class: output.failure_class,
-            });
+            runs.push(self.run_one(request).await?);
         }
         Ok(runs)
+    }
+
+    /// 执行一次 run；供 CLI 流式落盘和 `run_suite` 复用。
+    pub async fn run_one(&self, request: RunRequest) -> Result<EvalRun> {
+        let run_id = request.run_id.clone();
+        let task_id = request.task.id.clone();
+        let family = request.task.family.clone();
+        let arm = request.arm;
+        let repeat_index = request.repeat_index;
+        let budget_micros = request.task.budget_micros;
+        let output = self
+            .backend
+            .run(request)
+            .await
+            .with_context(|| format!("backend failed for run {run_id}"))?;
+        Ok(EvalRun {
+            run_id,
+            task_id,
+            family,
+            arm,
+            repeat_index,
+            outcome: output.outcome,
+            success_basis: output.success_basis,
+            cost_micros: output.cost_micros,
+            budget_micros,
+            tokens: output.tokens,
+            wall_ms: output.wall_ms,
+            human_min: output.human_min,
+            budget_exhausted: output.budget_exhausted,
+            failure_class: output.failure_class,
+        })
     }
 }
 

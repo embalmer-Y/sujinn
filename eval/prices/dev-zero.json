@@ -1,0 +1,18 @@
+{
+  "id": "sujinn-dev-zero-2026-12-28",
+  "currency": "CNY",
+  "effective_from": "2026-12-28",
+  "models": [
+    {
+      "provider": "sujinn-gateway",
+      "model": "sujinn-dev",
+      "model_version": "dev",
+      "input_uncached_micros_per_million_tokens": 0,
+      "cache_read_micros_per_million_tokens": 0,
+      "cache_write_micros_per_million_tokens": 0,
+      "output_micros_per_million_tokens": 0,
+      "reasoning_micros_per_million_tokens": 0,
+      "notes": "DEV/MOCK ONLY: zero prices for pipeline smoke tests; never use for R0 cost conclusions."
+    }
+  ]
+}
