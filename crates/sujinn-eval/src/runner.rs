@@ -35,6 +35,8 @@ pub struct RunOutput {
     pub human_min: f64,
     #[serde(default)]
     pub budget_exhausted: bool,
+    #[serde(default)]
+    pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<String>,
 }
@@ -117,6 +119,7 @@ impl<B: EvalBackend> EvalRunner<B> {
             wall_ms: output.wall_ms,
             human_min: output.human_min,
             budget_exhausted: output.budget_exhausted,
+            attempts: output.attempts,
             failure_class: output.failure_class,
         })
     }
@@ -150,6 +153,7 @@ mod tests {
                 wall_ms: 5,
                 human_min: 0.0,
                 budget_exhausted: false,
+                attempts: 1,
                 failure_class: (!accepted).then(|| "test_failed".into()),
             })
         }

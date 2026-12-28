@@ -1,0 +1,67 @@
+{
+  "name": "sujinn-r0-smoke-synthetic",
+  "version": "synthetic-2026-12-28",
+  "description": "SYNTHETIC SMOKE ONLY. Generic workflow cards for testing arm B/D plumbing. NOT built from 20 dev tasks, NOT verified, and NOT usable for R0 conclusions.",
+  "cards": [
+    {
+      "id": "smoke-file-convert",
+      "family": "file_convert",
+      "title": "文件转换通用流程",
+      "playbook": "先列出工作区文件并读取输入格式；用固定文档工具转换，不要保留到临时目录之外；完成后检查目标文件存在、页数/表头/关键文本正确，并保留原始输入。",
+      "trigger_keywords": ["转换", "PDF", "CSV", "XLSX", "DOCX", "合并"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "smoke-spreadsheet",
+      "family": "spreadsheet_cleanup",
+      "title": "表格整理通用流程",
+      "playbook": "先读表头确认列；逐项执行去重、筛选、汇总或排序；写入指定工作表后重新读取，核对表头、行数和合计，不要让空行或格式残留。",
+      "trigger_keywords": ["表格", "去重", "汇总", "筛选", "排序"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "smoke-receipts",
+      "family": "receipt_archive",
+      "title": "票据归档通用流程",
+      "playbook": "逐张读取票据的日期、商户、金额和类别；按题目要求筛选、去重、汇总或复制；用原文件名归档并生成清单，最后检查合计和是否多收了不符合日期的票据。",
+      "trigger_keywords": ["票据", "归档", "金额", "日期"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "smoke-research",
+      "family": "research_draft",
+      "title": "资料调研通用流程",
+      "playbook": "先读完全部来源文件；只使用文件中的事实，每条结论标注来源文件名；资料不足时明确说明，不编造数字或预测；最后按题目要求的输出文件名交付。",
+      "trigger_keywords": ["资料", "调研", "总结", "比较", "报告", "来源"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "smoke-followup",
+      "family": "scheduled_followup",
+      "title": "定时摘要与跟进通用流程",
+      "playbook": "以题目给出的“今天”为准；逐条记录负责人和期限，过滤掉已过期或不属于指定范围的条目；明确标出逾期和待跟进事项，并保留来源文件名。",
+      "trigger_keywords": ["跟进", "待办", "摘要", "逾期", "日期", "提醒"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    }
+  ]
+}

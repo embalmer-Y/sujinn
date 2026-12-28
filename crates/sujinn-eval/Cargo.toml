@@ -20,4 +20,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true }
 sujinn-gateway = { workspace = true }
+sujinn-proto = { workspace = true }
 tempfile = "3"
+tokio-util = { workspace = true }

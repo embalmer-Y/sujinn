@@ -2906,8 +2906,10 @@ dependencies = [
  "sujinn-adapters",
  "sujinn-core",
  "sujinn-gateway",
+ "sujinn-proto",
  "tempfile",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

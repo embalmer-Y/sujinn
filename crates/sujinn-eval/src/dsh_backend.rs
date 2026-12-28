@@ -21,10 +21,10 @@ use sujinn_adapters::{
 use sujinn_core::cost::{PriceTable, TaskOutcomeKind, TokenUsage};
 use uuid::Uuid;
 
-use crate::{EvalBackend, EvalTask, RunOutput, RunRequest};
+use crate::{Arm, EvalBackend, EvalTask, ExperienceBank, InjectionMode, RunOutput, RunRequest};
 
 pub const TASK_TOKEN_ENV: &str = "SUJINN_TASK_TOKEN";
-const EVAL_SYSTEM_PROMPT: &str = "You are a sujinn eval worker. Complete the user's task. When finished, reply with the final answer. Do not ask follow-up questions.";
+const EVAL_SYSTEM_PROMPT: &str = "You are a sujinn eval worker. Complete the user's task. When finished, reply with the final answer. If the request is under-specified or the available tools cannot do something, say so clearly instead of guessing; ask for clarification only when the task truly requires it.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verification {
@@ -148,11 +148,12 @@ struct GatewayUsage {
 }
 
 pub struct DshEvalBackend {
-    adapter: DshAdapter,
+    adapter: Arc<dyn AgentAdapter>,
     work_root: PathBuf,
     gateway_root_url: Option<String>,
     price: Option<PriceConfig>,
     verifier: Arc<dyn AcceptanceVerifier>,
+    experience: Option<Arc<ExperienceBank>>,
     tools_mcp: Option<PathBuf>,
     python_tools: Option<PathBuf>,
     fixture_root: Option<PathBuf>,
@@ -166,23 +167,39 @@ impl DshEvalBackend {
         work_root: impl Into<PathBuf>,
         verifier: Arc<dyn AcceptanceVerifier>,
     ) -> Self {
+        Self::with_agent_adapter(Arc::new(adapter.with_fixed_tools()), work_root, verifier)
+    }
+
+    /// 用任意 AgentAdapter 构造（测试和未来可选 CLI 服务后端）。
+    pub fn with_agent_adapter(
+        adapter: Arc<dyn AgentAdapter>,
+        work_root: impl Into<PathBuf>,
+        verifier: Arc<dyn AcceptanceVerifier>,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            adapter: adapter.with_fixed_tools(),
+            adapter,
             work_root: work_root.into(),
             gateway_root_url: None,
             price: None,
             verifier,
+            experience: None,
             tools_mcp: None,
             python_tools: None,
             fixture_root: None,
             timeout: Duration::from_secs(600),
             http,
         }
+    }
+
+    /// B/D 臂使用的冻结经验库。
+    pub fn with_experience(mut self, bank: Arc<ExperienceBank>) -> Self {
+        self.experience = Some(bank);
+        self
     }
 
     /// 网关根地址，例如 `http://127.0.0.1:8787`；DSH 的 provider base URL
@@ -283,7 +300,6 @@ impl EvalBackend for DshEvalBackend {
                 )
             })?;
         }
-        let token = format!("eval-{}", Uuid::new_v4().simple());
         let mcp_servers = match &self.tools_mcp {
             Some(command) => {
                 let command = fs::canonicalize(command).with_context(|| {
@@ -306,96 +322,176 @@ impl EvalBackend for DshEvalBackend {
             }
             None => vec![],
         };
-        let worker = WorkerRequest {
-            bot_id: "eval".into(),
-            subtask_id: request.run_id.clone(),
-            cwd: workspace.clone(),
-            prompt: request.task.prompt.clone(),
-            system_prompt: EVAL_SYSTEM_PROMPT.into(),
-            session_id: None,
-            permission: Permission::Write,
-            model: None,
-            reasoning_effort: None,
-            mcp_servers,
-            env: BTreeMap::from([(TASK_TOKEN_ENV.to_string(), token.clone())]),
-        };
-        let handle = self
-            .adapter
-            .start(worker)
-            .await
-            .context("start DSH eval worker")?;
-        let WorkerHandle {
-            mut events,
-            cancel,
-            done,
-        } = handle;
-        let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-        let (final_text, execution_error) = match tokio::time::timeout(self.timeout, done).await {
-            Ok(Ok(result)) => (result.final_text, result.error),
-            Ok(Err(error)) => (
-                String::new(),
-                Some(format!("DSH result channel closed: {error}")),
-            ),
-            Err(_) => {
-                cancel.cancel();
-                (String::new(), Some("DSH run timed out".to_string()))
-            }
-        };
-        cancel.cancel();
-        drain.abort();
 
-        let gateway_usage = self.fetch_usage(&token).await?;
-        let tokens = token_usage_from_gateway(&gateway_usage);
-        let cost_micros = match &self.price {
-            Some(price) => {
-                price
-                    .table
-                    .cost(&price.provider, &price.model, tokens)?
-                    .amount_micros
-            }
-            None => 0,
+        let experience_block =
+            match request.arm {
+                Arm::Experience => {
+                    let bank = self.experience.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("arm B requires a frozen experience bank")
+                    })?;
+                    bank.prompt_block(
+                        &request.task,
+                        InjectionMode::TopK,
+                        crate::experience::DEFAULT_TOP_K,
+                    )
+                }
+                Arm::SelectiveInjection => {
+                    let bank = self.experience.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("arm D requires a frozen experience bank")
+                    })?;
+                    bank.prompt_block(
+                        &request.task,
+                        InjectionMode::Selective,
+                        crate::experience::DEFAULT_TOP_K,
+                    )
+                }
+                Arm::NoMemory | Arm::EqualBudgetRetry => None,
+            };
+        let prompt = match experience_block {
+            Some(block) => format!("{block}\n{}", request.task.prompt),
+            None => request.task.prompt.clone(),
         };
-        let (outcome, success_basis, failure_class) = if let Some(error) = execution_error {
-            (
-                TaskOutcomeKind::Failed,
-                Some("dsh_session_failed".to_string()),
-                Some(format!("dsh_error: {error}")),
-            )
-        } else {
-            match self
-                .verifier
-                .verify(&request.task, &workspace, &final_text)
+
+        // C 臂：同一任务工作区内，最多 4 次新会话，共享同一任务预算。
+        let max_attempts = match request.arm {
+            Arm::EqualBudgetRetry => 4,
+            _ => 1,
+        };
+        let mut attempts = 0u32;
+        let mut tokens = TokenUsage::default();
+        let mut cost_micros = 0u64;
+        let mut accepted = false;
+        let mut success_basis = None;
+        let mut failure_class = None;
+
+        while attempts < max_attempts {
+            attempts += 1;
+            let token = format!("eval-{}", Uuid::new_v4().simple());
+            let worker = WorkerRequest {
+                bot_id: "eval".into(),
+                subtask_id: request.run_id.clone(),
+                cwd: workspace.clone(),
+                prompt: prompt.clone(),
+                system_prompt: EVAL_SYSTEM_PROMPT.into(),
+                session_id: None,
+                permission: Permission::Write,
+                model: None,
+                reasoning_effort: None,
+                mcp_servers: mcp_servers.clone(),
+                env: BTreeMap::from([(TASK_TOKEN_ENV.to_string(), token.clone())]),
+            };
+            let handle = self
+                .adapter
+                .start(worker)
                 .await
+                .context("start eval worker")?;
+            let WorkerHandle {
+                mut events,
+                cancel,
+                done,
+            } = handle;
+            let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+            let (final_text, execution_error) = match tokio::time::timeout(self.timeout, done).await
             {
-                Ok(verification) if verification.accepted => (
-                    TaskOutcomeKind::Accepted,
-                    Some(verification.success_basis),
-                    verification.failure_class,
+                Ok(Ok(result)) => (result.final_text, result.error),
+                Ok(Err(error)) => (
+                    String::new(),
+                    Some(format!("worker result channel closed: {error}")),
                 ),
-                Ok(verification) => (
-                    TaskOutcomeKind::Failed,
-                    Some(verification.success_basis),
-                    verification.failure_class,
-                ),
-                Err(error) => (
-                    TaskOutcomeKind::Failed,
-                    Some("verifier_error".to_string()),
-                    Some(format!("verifier_error: {error}")),
-                ),
+                Err(_) => {
+                    cancel.cancel();
+                    (String::new(), Some("worker run timed out".to_string()))
+                }
+            };
+            cancel.cancel();
+            drain.abort();
+
+            let gateway_usage = self.fetch_usage(&token).await?;
+            let attempt_tokens = token_usage_from_gateway(&gateway_usage);
+            let attempt_cost = match &self.price {
+                Some(price) => {
+                    price
+                        .table
+                        .cost(&price.provider, &price.model, attempt_tokens)?
+                        .amount_micros
+                }
+                None => 0,
+            };
+            accumulate_tokens(&mut tokens, &attempt_tokens);
+            cost_micros = cost_micros.saturating_add(attempt_cost);
+
+            let (attempt_accepted, attempt_basis, attempt_failure) =
+                if let Some(error) = execution_error {
+                    (
+                        false,
+                        Some("dsh_session_failed".to_string()),
+                        Some(format!("dsh_error: {error}")),
+                    )
+                } else {
+                    match self
+                        .verifier
+                        .verify(&request.task, &workspace, &final_text)
+                        .await
+                    {
+                        Ok(verification) => (
+                            verification.accepted,
+                            Some(verification.success_basis),
+                            verification.failure_class,
+                        ),
+                        Err(error) => (
+                            false,
+                            Some("verifier_error".to_string()),
+                            Some(format!("verifier_error: {error}")),
+                        ),
+                    }
+                };
+            accepted = attempt_accepted;
+            success_basis = attempt_basis;
+            failure_class = attempt_failure;
+            if accepted {
+                break;
             }
-        };
-        let budget_exhausted = cost_micros > request.task.budget_micros;
+            // 已经触到任务预算后不再开新会话；单次尝试本身可能略微越过预算。
+            if cost_micros >= request.task.budget_micros {
+                break;
+            }
+        }
+
+        // 指标定义：触顶且未验收。
+        let budget_exhausted = !accepted && cost_micros >= request.task.budget_micros;
         Ok(RunOutput {
-            outcome,
+            outcome: if accepted {
+                TaskOutcomeKind::Accepted
+            } else {
+                TaskOutcomeKind::Failed
+            },
             success_basis,
             cost_micros,
             tokens,
             wall_ms: started.elapsed().as_millis() as u64,
             human_min: 0.0,
             budget_exhausted,
+            attempts,
             failure_class,
         })
     }
+}
+
+fn accumulate_tokens(total: &mut TokenUsage, usage: &TokenUsage) {
+    total.input_uncached = total.input_uncached.saturating_add(usage.input_uncached);
+    total.cache_read = total.cache_read.saturating_add(usage.cache_read);
+    total.cache_write = total.cache_write.saturating_add(usage.cache_write);
+    total.output_text = total.output_text.saturating_add(usage.output_text);
+    total.reasoning = total.reasoning.saturating_add(usage.reasoning);
+    total.total = [
+        total.input_uncached,
+        total.cache_read,
+        total.cache_write,
+        total.output_text,
+        total.reasoning,
+    ]
+    .into_iter()
+    .fold(0u64, u64::saturating_add);
 }
 
 fn token_usage_from_gateway(usage: &GatewayUsage) -> TokenUsage {
@@ -438,8 +534,13 @@ fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use sujinn_adapters::DshProviderConfig;
     use sujinn_core::cost::ModelPrice;
+    use sujinn_proto::methods::BackendStatus;
+    use tokio::sync::{mpsc, oneshot};
 
     #[test]
     fn converts_gateway_usage_to_exclusive_buckets() {
@@ -496,6 +597,243 @@ mod tests {
                 failure_class: (!accepted).then(|| "text_mismatch".into()),
             })
         }
+    }
+
+    #[derive(Clone)]
+    enum FakeOutcome {
+        Final(&'static str),
+        Error(&'static str),
+    }
+
+    struct ScriptedAdapter {
+        outcomes: Mutex<VecDeque<FakeOutcome>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedAdapter {
+        fn new(outcomes: impl IntoIterator<Item = FakeOutcome>) -> Self {
+            Self {
+                outcomes: Mutex::new(outcomes.into_iter().collect()),
+                prompts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentAdapter for ScriptedAdapter {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+
+        async fn detect(&self) -> BackendStatus {
+            BackendStatus {
+                id: "scripted".into(),
+                available: true,
+                version: None,
+                reason: None,
+            }
+        }
+
+        async fn start(&self, request: WorkerRequest) -> Result<WorkerHandle> {
+            self.prompts.lock().unwrap().push(request.prompt);
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(FakeOutcome::Final("OK"));
+            let (events_tx, events) = mpsc::channel(4);
+            let (done_tx, done) = oneshot::channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            tokio::spawn(async move {
+                let _ = events_tx.try_send(sujinn_adapters::WorkerEvent::Session {
+                    session_id: "scripted-session".into(),
+                });
+                let (final_text, error) = match outcome {
+                    FakeOutcome::Final(text) => (text.to_string(), None),
+                    FakeOutcome::Error(error) => (String::new(), Some(error.to_string())),
+                };
+                let _ = events_tx.try_send(sujinn_adapters::WorkerEvent::Final {
+                    text: final_text.clone(),
+                });
+                let _ = done_tx.send(sujinn_adapters::WorkerResult {
+                    session_id: "scripted-session".into(),
+                    final_text,
+                    error,
+                });
+            });
+            Ok(WorkerHandle {
+                events,
+                cancel,
+                done,
+            })
+        }
+    }
+
+    fn scripted_task() -> EvalTask {
+        EvalTask {
+            id: "scripted".into(),
+            family: "receipt_archive".into(),
+            title: "scripted".into(),
+            prompt: "请按交通票据归档。".into(),
+            input_files: vec![],
+            acceptance: "text OK".into(),
+            fixture_dir: None,
+            acceptance_script: None,
+            acceptance_params: serde_json::Value::Null,
+            budget_micros: 10_000_000,
+            kind: crate::TaskKind::Main,
+        }
+    }
+
+    fn scripted_request(arm: Arm) -> RunRequest {
+        RunRequest {
+            run_id: "scripted-run".into(),
+            task: scripted_task(),
+            arm,
+            repeat_index: 0,
+        }
+    }
+
+    fn scripted_backend(
+        outcomes: Vec<FakeOutcome>,
+    ) -> (tempfile::TempDir, Arc<ScriptedAdapter>, DshEvalBackend) {
+        let adapter = Arc::new(ScriptedAdapter::new(outcomes));
+        let dir = tempfile::tempdir().unwrap();
+        let backend = DshEvalBackend::with_agent_adapter(
+            adapter.clone(),
+            dir.path().join("runs"),
+            Arc::new(ContainsVerifier("OK")),
+        );
+        (dir, adapter, backend)
+    }
+
+    #[tokio::test]
+    async fn equal_budget_retry_uses_new_sessions_until_success() {
+        let (_dir, adapter, backend) = scripted_backend(vec![
+            FakeOutcome::Error("first attempt broke"),
+            FakeOutcome::Final("not yet"),
+            FakeOutcome::Final("OK"),
+        ]);
+        let output = backend
+            .run(scripted_request(Arm::EqualBudgetRetry))
+            .await
+            .unwrap();
+        assert_eq!(output.outcome, TaskOutcomeKind::Accepted);
+        assert_eq!(output.attempts, 3);
+        let prompts = adapter.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts.iter().all(|prompt| prompt == "请按交通票据归档。"));
+    }
+
+    #[tokio::test]
+    async fn retry_arm_stops_after_four_attempts() {
+        let (_dir, _adapter, backend) = scripted_backend(vec![FakeOutcome::Final("nope"); 5]);
+        let output = backend
+            .run(scripted_request(Arm::EqualBudgetRetry))
+            .await
+            .unwrap();
+        assert_eq!(output.outcome, TaskOutcomeKind::Failed);
+        assert_eq!(output.attempts, 4);
+        assert_eq!(output.failure_class.as_deref(), Some("text_mismatch"));
+    }
+
+    #[tokio::test]
+    async fn memory_arms_require_and_inject_a_bank() {
+        let (_dir, _adapter, backend) = scripted_backend(vec![]);
+        let error = backend
+            .run(scripted_request(Arm::Experience))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("experience bank"), "{error}");
+        drop(backend);
+
+        let card = crate::ExperienceCard {
+            id: "receipt-card".into(),
+            family: "receipt_archive".into(),
+            title: "交通票据".into(),
+            playbook: "按日期排序，只保留符合范围的票据。".into(),
+            trigger_keywords: vec!["交通".into(), "票据".into()],
+            source_task_ids: vec![],
+            verified_successes: 0,
+            harm_rate: 0.0,
+            enabled: true,
+            last_verified_at: String::new(),
+        };
+        let bank = Arc::new(crate::ExperienceBank {
+            name: "test".into(),
+            version: "1".into(),
+            description: None,
+            cards: vec![card],
+        });
+
+        let (_dir, adapter, backend) = scripted_backend(vec![]);
+        let backend = backend.with_experience(bank.clone());
+        backend
+            .run(scripted_request(Arm::Experience))
+            .await
+            .unwrap();
+        let prompt = adapter.prompts.lock().unwrap().remove(0);
+        assert!(prompt.contains("<experience>"));
+        assert!(prompt.contains("按日期排序"));
+
+        adapter.prompts.lock().unwrap().clear();
+        backend
+            .run(scripted_request(Arm::SelectiveInjection))
+            .await
+            .unwrap();
+        let prompt = adapter.prompts.lock().unwrap().remove(0);
+        assert!(prompt.contains("<experience>"));
+
+        let mut unmatched = scripted_request(Arm::SelectiveInjection);
+        unmatched.task.prompt = "请整理文件。".into();
+        adapter.prompts.lock().unwrap().clear();
+        backend.run(unmatched).await.unwrap();
+        let prompt = adapter.prompts.lock().unwrap().remove(0);
+        assert!(!prompt.contains("<experience>"));
+    }
+
+    #[tokio::test]
+    async fn retry_arm_accumulates_cost_and_stops_at_budget() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let app = axum::Router::new().route(
+            "/v1/usage",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "reasoning_tokens": 0
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (_dir, _adapter, backend) = scripted_backend(vec![FakeOutcome::Final("nope"); 4]);
+        let backend = backend
+            .with_gateway(format!("http://{address}"))
+            .with_price(PriceConfig {
+                provider: "sujinn-gateway".into(),
+                model: "sujinn-dev".into(),
+                table: price_table(),
+            });
+        let mut request = scripted_request(Arm::EqualBudgetRetry);
+        request.task.budget_micros = 1_500;
+        let output = backend.run(request).await.unwrap();
+        assert_eq!(output.outcome, TaskOutcomeKind::Failed);
+        assert_eq!(output.attempts, 2);
+        // 1000 uncached * 1 + 100 output * 2 = 1200 micros per attempt.
+        assert_eq!(output.cost_micros, 2_400);
+        assert_eq!(output.tokens.input_uncached, 2_000);
+        assert_eq!(output.tokens.output_text, 200);
+        assert!(output.budget_exhausted);
+        server.abort();
     }
 
     #[tokio::test]

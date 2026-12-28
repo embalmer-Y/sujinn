@@ -5,6 +5,7 @@
 //! 不依赖具体模型提供方。
 
 pub mod dsh_backend;
+pub mod experience;
 pub mod metrics;
 pub mod model;
 pub mod runner;
@@ -12,6 +13,7 @@ pub mod runner;
 pub use dsh_backend::{
     AcceptanceVerifier, DshEvalBackend, PriceConfig, ScriptAcceptance, TASK_TOKEN_ENV, Verification,
 };
+pub use experience::{ExperienceBank, ExperienceCard, InjectionMode};
 pub use metrics::{
     ArmMetrics, BOOTSTRAP_REPETITIONS, BOOTSTRAP_SEED, EvalReport, PairedComparison, evaluate,
 };

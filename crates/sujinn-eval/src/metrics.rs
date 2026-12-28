@@ -39,6 +39,12 @@ pub struct ArmMetrics {
     pub pass_at_1: f64,
     pub pass_pow_k: Option<f64>,
     pub failure_classes: BTreeMap<String, usize>,
+    /// 所有 run 的 worker 会话总数。
+    #[serde(default)]
+    pub worker_attempts: usize,
+    /// 重试次数 / 任务数；重试 = attempts-1 的总和。
+    #[serde(default)]
+    pub retry_rate: f64,
     /// 任务级 bootstrap 95% CI：success@B。
     #[serde(default)]
     pub success_at_budget_ci95: Option<[f64; 2]>,
@@ -61,6 +67,10 @@ impl ArmMetrics {
         }
 
         let accepted_runs = arm_runs.iter().filter(|run| run.accepted()).count();
+        let worker_attempts = arm_runs
+            .iter()
+            .map(|run| run.attempts.max(1) as usize)
+            .sum::<usize>();
         let successes_at_budget = arm_runs
             .iter()
             .filter(|run| run.success_at_budget())
@@ -176,6 +186,12 @@ impl ArmMetrics {
             pass_at_1: ratio(accepted_runs, run_count),
             pass_pow_k,
             failure_classes: failures,
+            worker_attempts,
+            retry_rate: if groups.is_empty() {
+                0.0
+            } else {
+                (worker_attempts.saturating_sub(run_count) as f64) / groups.len() as f64
+            },
             success_at_budget_ci95,
             cps_at_budget_ci95_micros,
             budget_curve,
@@ -507,6 +523,7 @@ mod tests {
             wall_ms: 1_000,
             human_min: 0.0,
             budget_exhausted: false,
+            attempts: 1,
             failure_class: (!accepted).then(|| "test_failed".to_string()),
         }
     }
@@ -558,6 +575,19 @@ mod tests {
         let runs = vec![run("t1", Arm::NoMemory, 0, true, 100)];
         let metrics = ArmMetrics::from_runs(Arm::NoMemory, &runs, 2);
         assert_eq!(metrics.pass_pow_k, None);
+    }
+
+    #[test]
+    fn retry_rate_counts_extra_worker_sessions_per_task() {
+        let mut retried = run("t1", Arm::EqualBudgetRetry, 0, true, 100);
+        retried.attempts = 3;
+        let metrics = ArmMetrics::from_runs(Arm::EqualBudgetRetry, &[retried], 1);
+        assert_eq!(metrics.worker_attempts, 3);
+        assert_eq!(metrics.retry_rate, 2.0);
+        let metrics =
+            ArmMetrics::from_runs(Arm::NoMemory, &[run("t1", Arm::NoMemory, 0, true, 100)], 1);
+        assert_eq!(metrics.worker_attempts, 1);
+        assert_eq!(metrics.retry_rate, 0.0);
     }
 
     #[test]

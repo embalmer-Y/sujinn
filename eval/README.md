@@ -24,11 +24,12 @@ cargo build -p sujinn-eval -p sujinn-gateway -p sujinn-mcp
 ./target/debug/sujinn-gateway \
   --listen 127.0.0.1:8787 --usage-db /tmp/sujinn-gateway.db
 
-# 完整矩阵（必须提供真实价格表；dev-zero 只能用于流程联调）
+# 完整矩阵（必须提供真实价格表和冻结经验库；dev-zero 只能用于流程联调）
 ./target/debug/sujinn-eval run eval/suites/r0-main.json \
   --out eval/runs/2026-12-28 \
   --gateway-url http://127.0.0.1:8787 \
-  --price-file eval/prices/dev-zero.json \
+  --price-file eval/prices/<frozen>.json \
+  --experience eval/experience/<frozen-bank>.json \
   --provider sujinn-gateway --model sujinn-dev
 ```
 
@@ -42,8 +43,23 @@ smoke 子集示例：
   --task fc01-merge-pdfs --arm A --k 1
 ```
 
-`runs.jsonl` 每次 run 追加写入并 flush；`report.json` 由 `sujinn-eval report` 同一套统计生成；`meta.json` 记录模型、网关、价格表、夹具/验收目录和完成状态。`run` 默认单并发、顺序执行，`--task/--arm/--k` 只用于 smoke 或调试，R0 正式报告不得使用过滤后的结果。
+需要 B/D 臂时追加：
+
+```bash
+  --experience eval/experience/smoke-synthetic.json
+```
+
+`runs.jsonl` 每次 run 追加写入并 flush；`report.json` 由 `sujinn-eval report` 同一套统计生成；`meta.json` 记录模型、网关、价格表、夹具/验收目录、经验库和完成状态。`run` 默认单并发、顺序执行，`--task/--arm/--k` 只用于 smoke 或调试，R0 正式报告不得使用过滤后的结果。
+
+### 四臂实现
+
+- **A**：不注入经验，1 次 worker 会话。
+- **B**：冻结经验库中同任务族的 top-2 卡片注入任务提示开头；`--experience` 未提供时 `run` 会直接拒绝包含 B/D 的运行。
+- **C**：无经验；最多 4 次新会话，复用同一任务工作区和同一任务预算；成功即停，累计成本达到预算后不再开新会话。每次尝试有独立的 `SUJINN_TASK_TOKEN`，成本按各次网关用量求和。
+- **D**：同任务族且任务提示命中卡片触发词时才注入；当前是单轮 Worker 下的相关性门控近似，不是多轮/阶段切换门控。
+
+每次 run 的 `attempts` 记录实际 worker 会话数；报告给出 `worker_attempts` 和 `retry_rate`。经验库格式见 `eval/experience/smoke-synthetic.json`。该文件是**仅用于管道测试的合成卡**，不是 20 个开发任务构建的验证经验库；正式 R0 前必须用 20 个开发任务构建并冻结真实经验库，经验集与测试集实例隔离。
 
 报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。
 
-任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。
+任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式预注册前还需要：真实模型/价格表/预算校准、20 个开发任务与冻结经验库、以及 B/D 经验注入的对照验证。

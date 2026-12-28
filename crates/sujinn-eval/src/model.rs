@@ -202,6 +202,9 @@ pub struct EvalRun {
     pub human_min: f64,
     #[serde(default)]
     pub budget_exhausted: bool,
+    /// 本次 run 实际执行的 worker 会话数；A/B/D 为 1，C 至多 4。
+    #[serde(default)]
+    pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<String>,
 }

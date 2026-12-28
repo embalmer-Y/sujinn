@@ -9,8 +9,8 @@ use clap::{Parser, Subcommand};
 use sujinn_adapters::{AllowAll, DshAdapter, DshProviderConfig};
 use sujinn_core::cost::{PriceTable, TaskOutcomeKind};
 use sujinn_eval::{
-    Arm, DshEvalBackend, EvalRun, EvalRunner, EvalSuite, PriceConfig, ScriptAcceptance, evaluate,
-    read_runs,
+    Arm, DshEvalBackend, EvalRun, EvalRunner, EvalSuite, ExperienceBank, PriceConfig,
+    ScriptAcceptance, evaluate, read_runs,
 };
 
 #[derive(Parser)]
@@ -61,6 +61,9 @@ struct RunArgs {
     /// 验收脚本根目录；默认 eval/acceptance
     #[arg(long)]
     acceptance_root: Option<PathBuf>,
+    /// B/D 臂的冻结经验库 JSON；选择了 B 或 D 臂时必须提供
+    #[arg(long)]
+    experience: Option<PathBuf>,
     /// dsh 可执行文件；省略时使用 SUJINN_DSH_BIN 或 PATH 中的 dsh
     #[arg(long)]
     dsh_bin: Option<PathBuf>,
@@ -181,6 +184,27 @@ async fn run(args: RunArgs) -> Result<()> {
     // Fail before spending model budget if the price table lacks this route.
     price_table.price_for(&args.provider, &args.model)?;
 
+    let experience = match &args.experience {
+        Some(path) => Some((path.clone(), ExperienceBank::from_path(path)?)),
+        None => None,
+    };
+    if suite
+        .arms
+        .iter()
+        .any(|arm| matches!(arm, Arm::Experience | Arm::SelectiveInjection))
+        && experience.is_none()
+    {
+        bail!("arms B (experience) and D (selective_injection) require --experience <bank.json>");
+    }
+    let experience_meta = experience.as_ref().map(|(path, bank)| {
+        serde_json::json!({
+            "path": path,
+            "name": bank.name,
+            "version": bank.version,
+            "cards": bank.cards.len(),
+        })
+    });
+
     let fixture_root = default_existing_path(args.fixture_root, "eval/fixtures", "fixture root")?;
     let acceptance_root =
         default_existing_path(args.acceptance_root, "eval/acceptance", "acceptance root")?;
@@ -221,7 +245,7 @@ async fn run(args: RunArgs) -> Result<()> {
         api_key_env: sujinn_eval::TASK_TOKEN_ENV.into(),
         display_name: Some("sujinn eval gateway".into()),
     });
-    let backend = DshEvalBackend::new(
+    let mut backend = DshEvalBackend::new(
         adapter,
         work_root,
         Arc::new(ScriptAcceptance::new(acceptance_root.clone())),
@@ -235,6 +259,9 @@ async fn run(args: RunArgs) -> Result<()> {
         table: price_table.clone(),
     })
     .with_timeout(Duration::from_secs(args.timeout_seconds));
+    if let Some((_, bank)) = experience {
+        backend = backend.with_experience(Arc::new(bank));
+    }
     let runner = EvalRunner::new(backend);
     let requests = EvalRunner::<DshEvalBackend>::plan(&suite);
     let started_at = now_seconds();
@@ -259,6 +286,7 @@ async fn run(args: RunArgs) -> Result<()> {
         "acceptance_root": acceptance_root,
         "tools_mcp": tools_mcp,
         "python_tools": python_tools,
+        "experience": experience_meta,
         "started_at": started_at,
         "finished_at": null,
         "status": "running",
@@ -298,6 +326,7 @@ async fn run(args: RunArgs) -> Result<()> {
                     wall_ms: 0,
                     human_min: 0.0,
                     budget_exhausted: false,
+                    attempts: 1,
                     failure_class: Some(failure),
                 }
             }
@@ -348,6 +377,7 @@ async fn run(args: RunArgs) -> Result<()> {
         "acceptance_root": acceptance_root,
         "tools_mcp": tools_mcp,
         "python_tools": python_tools,
+        "experience": experience_meta,
         "started_at": started_at,
         "finished_at": now_seconds(),
         "status": "completed",
