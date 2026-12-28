@@ -88,6 +88,9 @@ pub struct ServiceEntry {
     pub model_channels: Vec<ModelChannel>,
     pub capabilities: Capabilities,
     pub review: Review,
+    /// 是否已通过服务级公开分发审核；默认 false，只用于内测。
+    #[serde(default)]
+    pub public_eligible: bool,
 }
 
 impl ServiceEntry {
@@ -440,6 +443,7 @@ mod tests {
                 reviewer: "sujinn".into(),
                 notes: None,
             },
+            public_eligible: false,
         }
     }
 

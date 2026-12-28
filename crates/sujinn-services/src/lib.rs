@@ -10,11 +10,14 @@
 
 pub mod catalog;
 pub mod manager;
+pub mod release;
 
 pub use catalog::{
     Artifact, ArtifactFormat, CATALOG_SCHEMA_VERSION, Capabilities, CatalogVerifier, LicenseInfo,
     ModelChannel, Review, ReviewStatus, RuntimeKind, ServiceCatalog, ServiceEntry, VerifiedCatalog,
 };
 pub use manager::{
-    InstalledService, LicenseAcceptance, ServiceManager, ServiceRecord, ServiceState,
+    DownloadProgress, InstallOptions, InstalledService, LicenseAcceptance, ProgressCallback,
+    ServiceManager, ServiceRecord, ServiceState,
 };
+pub use release::{GateCheck, ProductChannel, PublicReleaseGate};

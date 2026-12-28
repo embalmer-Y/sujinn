@@ -78,7 +78,8 @@ design-v2 §5.4 的关键约束：
         "status": "approved",
         "reviewed_at": "2026-12-01T00:00:00Z",
         "reviewer": "sujinn"
-      }
+      },
+      "public_eligible": false
     }
   ]
 }
@@ -89,7 +90,32 @@ design-v2 §5.4 的关键约束：
 
 ## 尚未完成 / 进入公开版前的门禁
 
-- App 的 CLI 服务页：列表、许可证展示、下载进度、取消、启用/停用、卸载 UI。
+### 产品通道与公开版门禁
+
+- `ProductChannel::InternalBeta` 是默认值；R2 内测可直接安装审核目录中的条目。
+- `ProductChannel::Public` 下，安装和启用服务前必须提供 `PublicReleaseGate`，
+  且三项都通过并有证据编号、评审时间：
+  - `strong_isolation`：强隔离方案评审；
+  - `license_terms`：许可证 / ToS 审核；
+  - `store_policy`：应用商店动态下载政策预审。
+- 服务条目还必须标记 `public_eligible: true`；默认 false，避免公开版误装只在内测
+  验证过的服务。
+- 门禁不满足时，`install` / `set_enabled` 在下载或启用前直接拒绝。
+
+### 下载进度与取消
+
+- `ServiceManager::install_with_options(..., InstallOptions)` 支持：
+  - `with_progress(callback)`：下载开始、每 256 KiB、以及结束时回调
+    `DownloadProgress { received, total }`；
+  - `with_cancel_token(token)`：在下载循环中检查取消；取消后清理临时文件，
+    未完成版本不会进入服务槽或 state。
+- `ServiceManager::install` 是默认无进度的便捷入口。
+- 这些只是 core 层能力，App 的下载进度条、取消按钮和错误文案仍需接入。
+
+### 仍待完成
+
+- App 的 CLI 服务页：列表、许可证展示、下载进度、取消、启用/停用、卸载 UI
+  （core 已支持进度/取消）。
 - 真实目录签名密钥、密钥轮换、目录 CDN 和离线缓存策略。
 - 第三方服务的 ACP 适配器、按任务启停、资源上限和受控出口。
 - 服务槽与 sujinn DB/Keystore/登录态/整块 `/sdcard` 隔离的 App/内核侧实现；

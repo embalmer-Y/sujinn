@@ -8,6 +8,7 @@ use std::io;
 use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -18,14 +19,75 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::Archive;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::catalog::{ModelChannel, ServiceEntry, VerifiedCatalog};
+use crate::release::{ProductChannel, PublicReleaseGate};
 
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_EXTRACTED_ENTRIES: usize = 50_000;
 const MAX_PATH_DEPTH: usize = 64;
 const STATE_SCHEMA_VERSION: u32 = 1;
+const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub received: u64,
+    pub total: u64,
+}
+
+impl DownloadProgress {
+    pub fn fraction(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.received.min(self.total) as f64) / (self.total as f64)
+        }
+    }
+}
+
+/// 下载进度回调；App 层可以用它更新 UI。
+pub type ProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct InstallOptions {
+    progress: Option<ProgressCallback>,
+    cancel: CancellationToken,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            progress: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+}
+
+impl InstallOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_progress(
+        mut self,
+        callback: impl Fn(DownloadProgress) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress = Some(Arc::new(callback));
+        self
+    }
+
+    /// App 取消下载时触发；清理临时文件和未完成版本槽。
+    pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel = token;
+        self
+    }
+
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicenseAcceptance {
@@ -93,6 +155,8 @@ pub struct ServiceManager {
     slot_root: PathBuf,
     platform: String,
     insecure_loopback_http: bool,
+    product_channel: ProductChannel,
+    public_gate: Option<PublicReleaseGate>,
     http: reqwest::Client,
 }
 
@@ -115,6 +179,8 @@ impl ServiceManager {
             slot_root,
             platform,
             insecure_loopback_http: false,
+            product_channel: ProductChannel::InternalBeta,
+            public_gate: None,
             http,
         })
     }
@@ -128,6 +194,44 @@ impl ServiceManager {
 
     pub fn platform(&self) -> &str {
         &self.platform
+    }
+
+    pub fn product_channel(&self) -> ProductChannel {
+        self.product_channel
+    }
+
+    pub fn with_channel(mut self, channel: ProductChannel) -> Self {
+        self.product_channel = channel;
+        self
+    }
+
+    /// 公开版必须提供三项已通过的门禁；内测不需要。
+    pub fn with_public_release_gate(mut self, gate: PublicReleaseGate) -> Self {
+        self.public_gate = Some(gate);
+        self
+    }
+
+    fn ensure_public_gate(&self) -> Result<()> {
+        if self.product_channel != ProductChannel::Public {
+            return Ok(());
+        }
+        let gate = self
+            .public_gate
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("public build is missing the public release gate"))?;
+        gate.validate()
+    }
+
+    fn ensure_entry_allowed(&self, entry: &ServiceEntry) -> Result<()> {
+        self.ensure_public_gate()?;
+        if self.product_channel == ProductChannel::Public && !entry.public_eligible {
+            bail!(
+                "service {} {} is not marked public_eligible",
+                entry.id,
+                entry.version
+            );
+        }
+        Ok(())
     }
 
     pub fn slot_root(&self) -> &Path {
@@ -178,9 +282,34 @@ impl ServiceManager {
         acceptance: &LicenseAcceptance,
         channel: ModelChannel,
     ) -> Result<InstalledService> {
+        self.install_with_options(
+            catalog,
+            service_id,
+            version,
+            acceptance,
+            channel,
+            InstallOptions::default(),
+        )
+        .await
+    }
+
+    /// 带下载进度/取消的安装入口；App 的“CLI 服务”页使用它。
+    pub async fn install_with_options(
+        &self,
+        catalog: &VerifiedCatalog,
+        service_id: &str,
+        version: &str,
+        acceptance: &LicenseAcceptance,
+        channel: ModelChannel,
+        options: InstallOptions,
+    ) -> Result<InstalledService> {
+        if options.cancel.is_cancelled() {
+            bail!("service installation cancelled");
+        }
         let entry = catalog.get(service_id, version).ok_or_else(|| {
             anyhow::anyhow!("service {service_id} version {version} not in catalog")
         })?;
+        self.ensure_entry_allowed(entry)?;
         entry.ensure_installable_for(&self.platform)?;
         if !entry.supports_channel(channel) {
             bail!("service {service_id} does not support model channel {channel:?}");
@@ -232,7 +361,8 @@ impl ServiceManager {
         let download_result = async {
             let url = Url::parse(&entry.artifact.url).context("parse artifact URL")?;
             self.check_download_url(&url)?;
-            self.download_artifact(&url, entry, &archive_path).await?;
+            self.download_artifact(&url, entry, &archive_path, &options)
+                .await?;
             fs::create_dir_all(&staging)?;
             make_private_dir(&staging)?;
             extract_targz(&archive_path, &staging)?;
@@ -287,6 +417,23 @@ impl ServiceManager {
     }
 
     pub fn set_enabled(&self, service_id: &str, enabled: bool) -> Result<()> {
+        if enabled {
+            let state = self.load_state()?;
+            let record = state
+                .services
+                .get(service_id)
+                .ok_or_else(|| anyhow::anyhow!("service {service_id} is not installed"))?;
+            let active_version = record
+                .active_version
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("service {service_id} has no active version"))?;
+            let installed = record.versions.get(active_version).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "service {service_id} active version {active_version} is not recorded"
+                )
+            })?;
+            self.ensure_entry_allowed(&installed.entry)?;
+        }
         let mut state = self.load_state()?;
         let record = state
             .services
@@ -343,7 +490,11 @@ impl ServiceManager {
         url: &Url,
         entry: &ServiceEntry,
         destination: &Path,
+        options: &InstallOptions,
     ) -> Result<()> {
+        if options.cancel.is_cancelled() {
+            bail!("service download cancelled");
+        }
         let response = self
             .http
             .get(url.clone())
@@ -368,8 +519,18 @@ impl ServiceManager {
             .open(destination)?;
         let mut hasher = Sha256::new();
         let mut bytes = 0u64;
+        let mut last_reported = 0u64;
+        if let Some(progress) = &options.progress {
+            progress(DownloadProgress {
+                received: 0,
+                total: entry.artifact.bytes,
+            });
+        }
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
+            if options.cancel.is_cancelled() {
+                bail!("service download cancelled");
+            }
             let chunk = chunk.context("read service artifact stream")?;
             bytes = bytes.saturating_add(chunk.len() as u64);
             if bytes > entry.artifact.bytes {
@@ -377,6 +538,16 @@ impl ServiceManager {
             }
             hasher.update(&chunk);
             io::Write::write_all(&mut file, &chunk)?;
+            if let Some(progress) = &options.progress
+                && (bytes == entry.artifact.bytes
+                    || bytes.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES)
+            {
+                progress(DownloadProgress {
+                    received: bytes,
+                    total: entry.artifact.bytes,
+                });
+                last_reported = bytes;
+            }
         }
         file.sync_all()?;
         drop(file);
@@ -539,6 +710,7 @@ mod tests {
         Artifact, ArtifactFormat, CATALOG_SCHEMA_VERSION, Capabilities, CatalogVerifier,
         LicenseInfo, Review, ReviewStatus, RuntimeKind, ServiceCatalog, ServiceEntry,
     };
+    use crate::release::GateCheck;
     use axum::Router;
     use axum::body::Bytes;
     use axum::routing::get;
@@ -610,6 +782,7 @@ mod tests {
                 reviewer: "sujinn".into(),
                 notes: None,
             },
+            public_eligible: false,
         }
     }
 
@@ -850,6 +1023,193 @@ mod tests {
                 .await
                 .is_err()
         );
+        server.abort();
+    }
+
+    fn approved_gate() -> PublicReleaseGate {
+        let approved = |name: &str| GateCheck {
+            approved: true,
+            evidence: format!("{name}-evidence"),
+            reviewed_at: "2026-12-01T00:00:00Z".into(),
+        };
+        PublicReleaseGate {
+            strong_isolation: approved("isolation"),
+            license_terms: approved("license"),
+            store_policy: approved("store"),
+        }
+    }
+
+    #[tokio::test]
+    async fn public_build_requires_gate_and_public_eligible_entry() {
+        let artifact = Arc::new(artifact_bytes());
+        let (url, server) = serve(artifact.clone()).await;
+        let base = entry(url, &artifact);
+        let dir = tempfile::tempdir().unwrap();
+
+        let no_gate = ServiceManager::new(dir.path().join("no-gate"))
+            .unwrap()
+            .with_loopback_http()
+            .with_channel(ProductChannel::Public);
+        assert!(
+            no_gate
+                .install(
+                    &verified(base.clone()),
+                    "demo-cli",
+                    "1.2.3",
+                    &acceptance(&base),
+                    ModelChannel::Gateway,
+                )
+                .await
+                .is_err()
+        );
+
+        let not_eligible = ServiceManager::new(dir.path().join("not-eligible"))
+            .unwrap()
+            .with_loopback_http()
+            .with_channel(ProductChannel::Public)
+            .with_public_release_gate(approved_gate());
+        assert!(
+            not_eligible
+                .install(
+                    &verified(base.clone()),
+                    "demo-cli",
+                    "1.2.3",
+                    &acceptance(&base),
+                    ModelChannel::Gateway,
+                )
+                .await
+                .is_err()
+        );
+
+        let mut public_entry = base.clone();
+        public_entry.public_eligible = true;
+        let public_verified = verified(public_entry.clone());
+        let mut bad_gate = approved_gate();
+        bad_gate.store_policy.approved = false;
+        let bad_gate_manager = ServiceManager::new(dir.path().join("bad-gate"))
+            .unwrap()
+            .with_loopback_http()
+            .with_channel(ProductChannel::Public)
+            .with_public_release_gate(bad_gate);
+        assert!(
+            bad_gate_manager
+                .install(
+                    &public_verified,
+                    "demo-cli",
+                    "1.2.3",
+                    &acceptance(&public_entry),
+                    ModelChannel::Gateway,
+                )
+                .await
+                .is_err()
+        );
+
+        let public_ok = ServiceManager::new(dir.path().join("public"))
+            .unwrap()
+            .with_loopback_http()
+            .with_channel(ProductChannel::Public)
+            .with_public_release_gate(approved_gate());
+        public_ok
+            .install(
+                &public_verified,
+                "demo-cli",
+                "1.2.3",
+                &acceptance(&public_entry),
+                ModelChannel::Gateway,
+            )
+            .await
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn public_build_cannot_enable_a_non_public_service() {
+        let artifact = Arc::new(artifact_bytes());
+        let (url, server) = serve(artifact.clone()).await;
+        let base = entry(url, &artifact);
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot");
+        let internal = ServiceManager::new(&slot).unwrap().with_loopback_http();
+        internal
+            .install(
+                &verified(base.clone()),
+                "demo-cli",
+                "1.2.3",
+                &acceptance(&base),
+                ModelChannel::Gateway,
+            )
+            .await
+            .unwrap();
+
+        let public = ServiceManager::new(&slot)
+            .unwrap()
+            .with_channel(ProductChannel::Public)
+            .with_public_release_gate(approved_gate());
+        assert!(public.set_enabled("demo-cli", true).is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn install_options_report_progress_and_allow_cancellation() {
+        let artifact = Arc::new(artifact_bytes());
+        let (url, server) = serve(artifact.clone()).await;
+        let entry = entry(url, &artifact);
+        let verified = verified(entry.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ServiceManager::new(dir.path().join("slot"))
+            .unwrap()
+            .with_loopback_http();
+        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = progress.clone();
+        let options =
+            InstallOptions::new().with_progress(move |value| captured.lock().unwrap().push(value));
+        manager
+            .install_with_options(
+                &verified,
+                "demo-cli",
+                "1.2.3",
+                &acceptance(&entry),
+                ModelChannel::Gateway,
+                options,
+            )
+            .await
+            .unwrap();
+        {
+            let progress = progress.lock().unwrap();
+            assert_eq!(
+                progress.first().copied(),
+                Some(DownloadProgress {
+                    received: 0,
+                    total: artifact.len() as u64
+                })
+            );
+            let last = progress.last().copied().unwrap();
+            assert_eq!(last.received, artifact.len() as u64);
+            assert_eq!(last.total, artifact.len() as u64);
+            assert_eq!(last.fraction(), 1.0);
+        }
+
+        let cancel_dir = tempfile::tempdir().unwrap();
+        let cancelled_manager = ServiceManager::new(cancel_dir.path().join("slot"))
+            .unwrap()
+            .with_loopback_http();
+        let token = CancellationToken::new();
+        token.cancel();
+        let options = InstallOptions::new().with_cancel_token(token);
+        assert!(
+            cancelled_manager
+                .install_with_options(
+                    &verified,
+                    "demo-cli",
+                    "1.2.3",
+                    &acceptance(&entry),
+                    ModelChannel::Gateway,
+                    options,
+                )
+                .await
+                .is_err()
+        );
+        assert!(!cancelled_manager.version_dir("demo-cli", "1.2.3").exists());
         server.abort();
     }
 }
