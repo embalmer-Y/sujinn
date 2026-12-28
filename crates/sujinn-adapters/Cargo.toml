@@ -18,4 +18,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
+sujinn-gateway = { workspace = true }
 tempfile = "3"

@@ -23,6 +23,7 @@ sujinn-proto = { path = "crates/sujinn-proto" }
 sujinn-core = { path = "crates/sujinn-core" }
 sujinn-client = { path = "crates/sujinn-client" }
 sujinn-adapters = { path = "crates/sujinn-adapters" }
+sujinn-gateway = { path = "crates/sujinn-gateway" }
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }

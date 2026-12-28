@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub use dsh::DshAdapter;
+pub use launch::DshProviderConfig;
 
 /// worker 的权限档。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

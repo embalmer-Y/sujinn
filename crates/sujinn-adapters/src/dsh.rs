@@ -34,7 +34,7 @@ use sujinn_proto::methods::BackendStatus;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::launch::{self, DshLaunch};
+use crate::launch::{self, DshLaunch, DshProviderConfig};
 use crate::{
     AgentAdapter, McpServerConfig, PermissionDecider, PermissionDecision, PermissionRequest,
     WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult,
@@ -53,6 +53,7 @@ pub struct DshAdapter {
     command: PathBuf,
     launch_base: PathBuf,
     decider: Arc<dyn PermissionDecider>,
+    provider: Option<DshProviderConfig>,
 }
 
 impl DshAdapter {
@@ -65,11 +66,18 @@ impl DshAdapter {
             command,
             launch_base: launch_base.into(),
             decider,
+            provider: None,
         }
     }
 
     pub fn with_command(mut self, command: impl Into<PathBuf>) -> Self {
         self.command = command.into();
+        self
+    }
+
+    /// 用自定义 OpenAI 兼容网关作为 DSH 模型 provider。
+    pub fn with_provider(mut self, provider: DshProviderConfig) -> Self {
+        self.provider = Some(provider);
         self
     }
 }
@@ -117,8 +125,13 @@ impl AgentAdapter for DshAdapter {
 
     async fn start(&self, req: WorkerRequest) -> anyhow::Result<WorkerHandle> {
         let id = format!("{}-{}", req.subtask_id, uuid::Uuid::new_v4().simple());
-        let launch =
-            launch::prepare_launch(&self.launch_base, &id, &req.system_prompt, req.permission)?;
+        let launch = launch::prepare_launch_with_provider(
+            &self.launch_base,
+            &id,
+            &req.system_prompt,
+            req.permission,
+            self.provider.as_ref(),
+        )?;
         let command = self.command.clone();
         let decider = self.decider.clone();
         let (events_tx, events) = mpsc::channel(EVENT_BUFFER);

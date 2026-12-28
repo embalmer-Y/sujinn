@@ -18,6 +18,19 @@ use std::path::{Path, PathBuf};
 
 use crate::Permission;
 
+/// 设计里的自定义模型网关路由。通过 DSH 的 pi-ai provider row 注入；
+/// Key 不写进 patch，而是引用一个环境变量。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshProviderConfig {
+    /// provider route id，例如 `sujinn-gateway`。
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    /// 由 DSH 进程环境提供的 API key 变量名。
+    pub api_key_env: String,
+    pub display_name: Option<String>,
+}
+
 /// 一次启动的 patch 文件。
 pub struct DshLaunch {
     dir: PathBuf,
@@ -53,6 +66,17 @@ pub fn prepare_launch(
     system_prompt: &str,
     permission: Permission,
 ) -> std::io::Result<DshLaunch> {
+    prepare_launch_with_provider(base_dir, id, system_prompt, permission, None)
+}
+
+/// 像 [prepare_launch] 一样写 patch，并可选择注入一个自定义 provider 和默认模型。
+pub fn prepare_launch_with_provider(
+    base_dir: &Path,
+    id: &str,
+    system_prompt: &str,
+    permission: Permission,
+    provider: Option<&DshProviderConfig>,
+) -> std::io::Result<DshLaunch> {
     let dir = base_dir.join(id);
     std::fs::create_dir_all(&dir)?;
     make_private_dir(&dir)?;
@@ -63,7 +87,7 @@ pub fn prepare_launch(
     let plugin_source = plugin_source(system_prompt, permission.sandbox_mode());
     write_private(&plugin, plugin_source.as_bytes())?;
 
-    let patch_source = serde_json::json!([
+    let mut patch_source = serde_json::json!([
         { "id": "permission", "disabled": true },
         {
             "insert": [
@@ -72,6 +96,54 @@ pub fn prepare_launch(
         },
         { "id": "acp", "inject": ["acpAppStartup", "sujinnPermissions"] }
     ]);
+    if let Some(provider) = provider {
+        let provider_id = provider.provider.clone();
+        let base_url = provider.base_url.clone();
+        let model = provider.model.clone();
+        let api_key_env = provider.api_key_env.clone();
+        let display_name = provider
+            .display_name
+            .clone()
+            .unwrap_or_else(|| provider_id.clone());
+        if let Some(acp) = patch_source
+            .as_array_mut()
+            .expect("launch patch is an array")
+            .iter_mut()
+            .find(|entry| entry["id"] == "acp")
+        {
+            acp["config"] = serde_json::json!({
+                "provider": provider_id.clone(),
+                "model": model.clone()
+            });
+        }
+        patch_source
+            .as_array_mut()
+            .expect("launch patch is an array")
+            .push(serde_json::json!({
+                "insert": [{
+                    "id": "sujinn-gateway-provider",
+                    "name": "@deepseek-ai/dsh-llm-pi-ai/provider",
+                    "config": {
+                        "provider": provider_id.clone(),
+                        "displayName": display_name.clone(),
+                        "apiKeyEnv": api_key_env.clone(),
+                        "api": "openai-completions",
+                        "baseURL": base_url.clone(),
+                        "models": [{"id": model.clone()}]
+                    }
+                }]
+            }));
+        patch_source
+            .as_array_mut()
+            .expect("launch patch is an array")
+            .push(serde_json::json!({
+                "id": "agent-default-model",
+                "config": {
+                    "provider": provider_id,
+                    "model": model
+                }
+            }));
+    }
     write_private(&patch, patch_source.to_string().as_bytes())?;
 
     Ok(DshLaunch { dir, patch })
@@ -217,5 +289,56 @@ mod tests {
     fn write_modes_map_to_dsh_sandbox_modes() {
         assert_eq!(Permission::ReadOnly.sandbox_mode(), "read-only");
         assert_eq!(Permission::Write.sandbox_mode(), "workspace-write");
+    }
+
+    #[test]
+    fn provider_patch_adds_gateway_route_and_default_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = DshProviderConfig {
+            provider: "sujinn-gateway".into(),
+            base_url: "http://127.0.0.1:8787/v1".into(),
+            model: "dev-model".into(),
+            api_key_env: "SUJINN_TASK_TOKEN".into(),
+            display_name: Some("sujinn gateway".into()),
+        };
+        let launch = prepare_launch_with_provider(
+            dir.path(),
+            "attempt-gw",
+            "test prompt",
+            Permission::Write,
+            Some(&provider),
+        )
+        .unwrap();
+        let patch: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(launch.patch_path()).unwrap()).unwrap();
+        let entries = patch.as_array().unwrap();
+
+        let route = entries
+            .iter()
+            .filter_map(|entry| entry.get("insert"))
+            .filter_map(|insert| insert.as_array())
+            .flatten()
+            .find(|item| item["name"] == "@deepseek-ai/dsh-llm-pi-ai/provider")
+            .expect("provider row inserted");
+        assert_eq!(route["name"], "@deepseek-ai/dsh-llm-pi-ai/provider");
+        assert_eq!(route["config"]["provider"], "sujinn-gateway");
+        assert_eq!(route["config"]["baseURL"], "http://127.0.0.1:8787/v1");
+        assert_eq!(route["config"]["apiKeyEnv"], "SUJINN_TASK_TOKEN");
+        assert_eq!(route["config"]["models"][0]["id"], "dev-model");
+
+        let default_model = entries
+            .iter()
+            .find(|entry| entry["id"] == "agent-default-model")
+            .expect("default model override");
+        assert_eq!(default_model["config"]["provider"], "sujinn-gateway");
+        assert_eq!(default_model["config"]["model"], "dev-model");
+
+        let acp = entries
+            .iter()
+            .find(|entry| entry["id"] == "acp")
+            .expect("acp config override");
+        assert_eq!(acp["config"]["provider"], "sujinn-gateway");
+        assert_eq!(acp["config"]["model"], "dev-model");
+        launch.cleanup();
     }
 }
