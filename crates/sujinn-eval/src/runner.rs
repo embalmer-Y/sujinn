@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use sujinn_core::cost::{TaskOutcomeKind, TokenUsage};
+use sujinn_core::cost::{CostComponents, TaskOutcomeKind, TokenUsage};
 
 use crate::{Arm, EvalRun, EvalSuite, EvalTask};
 
@@ -29,6 +29,8 @@ pub struct RunOutput {
     pub cost_micros: u64,
     #[serde(default)]
     pub tokens: TokenUsage,
+    #[serde(default)]
+    pub cost_components: CostComponents,
     #[serde(default)]
     pub wall_ms: u64,
     #[serde(default)]
@@ -116,6 +118,7 @@ impl<B: EvalBackend> EvalRunner<B> {
             cost_micros: output.cost_micros,
             budget_micros,
             tokens: output.tokens,
+            cost_components: output.cost_components,
             wall_ms: output.wall_ms,
             human_min: output.human_min,
             budget_exhausted: output.budget_exhausted,
@@ -150,6 +153,7 @@ mod tests {
                 success_basis: accepted.then(|| "test".into()),
                 cost_micros: 100,
                 tokens: TokenUsage::new(10, 0, 0, 1, 0),
+                cost_components: CostComponents::default(),
                 wall_ms: 5,
                 human_min: 0.0,
                 budget_exhausted: false,

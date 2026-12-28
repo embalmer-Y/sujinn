@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use sujinn_adapters::{AllowAll, DshAdapter, DshProviderConfig};
-use sujinn_core::cost::{PriceTable, TaskOutcomeKind};
+use sujinn_core::cost::{CostComponents, PriceTable, TaskOutcomeKind};
 use sujinn_eval::{
     Arm, DshEvalBackend, EvalRun, EvalRunner, EvalSuite, ExperienceBank, PriceConfig,
     ScriptAcceptance, evaluate, read_runs,
@@ -366,6 +366,7 @@ async fn run(args: RunArgs) -> Result<()> {
                     cost_micros: 0,
                     budget_micros,
                     tokens: Default::default(),
+                    cost_components: CostComponents::default(),
                     wall_ms: 0,
                     human_min: 0.0,
                     budget_exhausted: false,

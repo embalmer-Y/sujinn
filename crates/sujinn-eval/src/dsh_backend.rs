@@ -18,7 +18,7 @@ use serde::Deserialize;
 use sujinn_adapters::{
     AgentAdapter, DshAdapter, McpServerConfig, Permission, WorkerHandle, WorkerRequest,
 };
-use sujinn_core::cost::{PriceTable, TaskOutcomeKind, TokenUsage};
+use sujinn_core::cost::{CostComponents, PriceTable, TaskOutcomeKind, TokenUsage};
 use uuid::Uuid;
 
 use crate::{Arm, EvalBackend, EvalTask, ExperienceBank, InjectionMode, RunOutput, RunRequest};
@@ -391,6 +391,7 @@ impl EvalBackend for DshEvalBackend {
         let mut attempts = 0u32;
         let mut tokens = TokenUsage::default();
         let mut cost_micros = 0u64;
+        let mut cost_components = CostComponents::default();
         let mut accepted = false;
         let mut success_basis = None;
         let mut failure_class = None;
@@ -441,10 +442,11 @@ impl EvalBackend for DshEvalBackend {
             let attempt_tokens = token_usage_from_gateway(&gateway_usage);
             let attempt_cost = match &self.price {
                 Some(price) => {
-                    price
+                    let cost = price
                         .table
-                        .cost(&price.provider, &price.model, attempt_tokens)?
-                        .amount_micros
+                        .cost(&price.provider, &price.model, attempt_tokens)?;
+                    accumulate_cost_components(&mut cost_components, &cost.components);
+                    cost.amount_micros
                 }
                 None => 0,
             };
@@ -499,6 +501,7 @@ impl EvalBackend for DshEvalBackend {
             success_basis,
             cost_micros,
             tokens,
+            cost_components,
             wall_ms: started.elapsed().as_millis() as u64,
             human_min: 0.0,
             budget_exhausted,
@@ -523,6 +526,18 @@ fn accumulate_tokens(total: &mut TokenUsage, usage: &TokenUsage) {
     ]
     .into_iter()
     .fold(0u64, u64::saturating_add);
+}
+
+fn accumulate_cost_components(total: &mut CostComponents, components: &CostComponents) {
+    total.input_uncached = total
+        .input_uncached
+        .saturating_add(components.input_uncached);
+    total.cache_read = total.cache_read.saturating_add(components.cache_read);
+    total.cache_write = total.cache_write.saturating_add(components.cache_write);
+    total.output = total.output.saturating_add(components.output);
+    total.reasoning = total.reasoning.saturating_add(components.reasoning);
+    total.tool = total.tool.saturating_add(components.tool);
+    total.other = total.other.saturating_add(components.other);
 }
 
 fn token_usage_from_gateway(usage: &GatewayUsage) -> TokenUsage {
@@ -866,6 +881,8 @@ mod tests {
         assert_eq!(output.cost_micros, 2_400);
         assert_eq!(output.tokens.input_uncached, 2_000);
         assert_eq!(output.tokens.output_text, 200);
+        assert_eq!(output.cost_components.input_uncached, 2_000);
+        assert_eq!(output.cost_components.output, 400);
         assert!(output.budget_exhausted);
         server.abort();
     }

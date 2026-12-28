@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use sujinn_core::cost::CostComponents;
 
 use crate::{Arm, EvalRun, EvalSuite, TaskKind};
 
@@ -54,6 +55,9 @@ pub struct ArmMetrics {
     /// 预算曲线：0.5B/0.75B/B/1.25B 下的 success@B。
     #[serde(default)]
     pub budget_curve: BTreeMap<String, f64>,
+    /// 模型成本分项合计（micros）。
+    #[serde(default)]
+    pub total_cost_components: CostComponents,
 }
 
 impl ArmMetrics {
@@ -79,6 +83,10 @@ impl ArmMetrics {
             .iter()
             .map(|run| run.cost_micros)
             .fold(0u64, u64::saturating_add);
+        let mut total_cost_components = CostComponents::default();
+        for run in &arm_runs {
+            add_cost_components(&mut total_cost_components, &run.cost_components);
+        }
         let costs: Vec<u64> = arm_runs.iter().map(|run| run.cost_micros).collect();
         let budget_exhausted = arm_runs.iter().filter(|run| run.budget_exhausted).count();
         let failures = arm_runs
@@ -195,8 +203,21 @@ impl ArmMetrics {
             success_at_budget_ci95,
             cps_at_budget_ci95_micros,
             budget_curve,
+            total_cost_components,
         }
     }
+}
+
+fn add_cost_components(total: &mut CostComponents, components: &CostComponents) {
+    total.input_uncached = total
+        .input_uncached
+        .saturating_add(components.input_uncached);
+    total.cache_read = total.cache_read.saturating_add(components.cache_read);
+    total.cache_write = total.cache_write.saturating_add(components.cache_write);
+    total.output = total.output.saturating_add(components.output);
+    total.reasoning = total.reasoning.saturating_add(components.reasoning);
+    total.tool = total.tool.saturating_add(components.tool);
+    total.other = total.other.saturating_add(components.other);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -520,6 +541,7 @@ mod tests {
             cost_micros: cost,
             budget_micros: 500,
             tokens: TokenUsage::new(90, 10, 0, 5, 0),
+            cost_components: CostComponents::default(),
             wall_ms: 1_000,
             human_min: 0.0,
             budget_exhausted: false,
@@ -588,6 +610,20 @@ mod tests {
             ArmMetrics::from_runs(Arm::NoMemory, &[run("t1", Arm::NoMemory, 0, true, 100)], 1);
         assert_eq!(metrics.worker_attempts, 1);
         assert_eq!(metrics.retry_rate, 0.0);
+    }
+
+    #[test]
+    fn cost_components_are_aggregated_per_arm() {
+        let mut first = run("t1", Arm::NoMemory, 0, true, 100);
+        first.cost_components.input_uncached = 60;
+        first.cost_components.output = 40;
+        let mut second = run("t1", Arm::NoMemory, 1, true, 100);
+        second.cost_components.cache_read = 30;
+        second.cost_components.output = 70;
+        let metrics = ArmMetrics::from_runs(Arm::NoMemory, &[first, second], 2);
+        assert_eq!(metrics.total_cost_components.input_uncached, 60);
+        assert_eq!(metrics.total_cost_components.cache_read, 30);
+        assert_eq!(metrics.total_cost_components.output, 110);
     }
 
     #[test]

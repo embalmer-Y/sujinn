@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sujinn_core::cost::{TaskOutcomeKind, TokenUsage};
+use sujinn_core::cost::{CostComponents, TaskOutcomeKind, TokenUsage};
 
 /// 四臂：
 /// A 无经验、B 经验记忆（冻结）、C 等预算多重试、D 选择性注入。
@@ -196,6 +196,9 @@ pub struct EvalRun {
     pub budget_micros: u64,
     #[serde(default)]
     pub tokens: TokenUsage,
+    /// 模型成本分项（micros）；工具/记忆/评测等由其他 scope 另行归集。
+    #[serde(default)]
+    pub cost_components: CostComponents,
     #[serde(default)]
     pub wall_ms: u64,
     #[serde(default)]
