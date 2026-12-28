@@ -2750,11 +2750,13 @@ name = "sujinn-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sujinn-client",
+ "sujinn-engine",
  "sujinn-proto",
  "tempfile",
  "tokio",

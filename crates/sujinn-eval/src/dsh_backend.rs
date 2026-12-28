@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
-use sujinn_adapters::{AgentAdapter, DshAdapter, Permission, WorkerHandle, WorkerRequest};
+use sujinn_adapters::{
+    AgentAdapter, DshAdapter, McpServerConfig, Permission, WorkerHandle, WorkerRequest,
+};
 use sujinn_core::cost::{PriceTable, TaskOutcomeKind, TokenUsage};
 use uuid::Uuid;
 
@@ -61,6 +63,8 @@ pub struct DshEvalBackend {
     gateway_root_url: Option<String>,
     price: Option<PriceConfig>,
     verifier: Arc<dyn AcceptanceVerifier>,
+    tools_mcp: Option<PathBuf>,
+    python_tools: Option<PathBuf>,
     timeout: Duration,
     http: reqwest::Client,
 }
@@ -77,11 +81,13 @@ impl DshEvalBackend {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            adapter,
+            adapter: adapter.with_fixed_tools(),
             work_root: work_root.into(),
             gateway_root_url: None,
             price: None,
             verifier,
+            tools_mcp: None,
+            python_tools: None,
             timeout: Duration::from_secs(600),
             http,
         }
@@ -101,6 +107,17 @@ impl DshEvalBackend {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// 给 Worker 暴露固定工具 MCP。`command` 是 `sujinn-tools-mcp` 可执行文件。
+    pub fn with_tool_mcp(
+        mut self,
+        command: impl Into<PathBuf>,
+        python_tools: Option<PathBuf>,
+    ) -> Self {
+        self.tools_mcp = Some(command.into());
+        self.python_tools = python_tools;
         self
     }
 
@@ -158,6 +175,22 @@ impl EvalBackend for DshEvalBackend {
         std::fs::create_dir_all(&workspace)
             .with_context(|| format!("create eval workspace {}", workspace.display()))?;
         let token = format!("eval-{}", Uuid::new_v4().simple());
+        let mcp_servers = match &self.tools_mcp {
+            Some(command) => {
+                let mut args = vec!["--root".to_string(), workspace.display().to_string()];
+                if let Some(script) = &self.python_tools {
+                    args.push("--python-tools".into());
+                    args.push(script.display().to_string());
+                }
+                vec![McpServerConfig::Stdio {
+                    name: "sujinn-tools".into(),
+                    command: command.display().to_string(),
+                    args,
+                    env: BTreeMap::new(),
+                }]
+            }
+            None => vec![],
+        };
         let worker = WorkerRequest {
             bot_id: "eval".into(),
             subtask_id: request.run_id.clone(),
@@ -168,7 +201,7 @@ impl EvalBackend for DshEvalBackend {
             permission: Permission::Write,
             model: None,
             reasoning_effort: None,
-            mcp_servers: vec![],
+            mcp_servers,
             env: BTreeMap::from([(TASK_TOKEN_ENV.to_string(), token.clone())]),
         };
         let handle = self
@@ -386,6 +419,103 @@ mod tests {
         assert!(output.tokens.total > 0);
         assert!(output.success_basis.as_deref() == Some("test_contains"));
         assert!(output.failure_class.is_none());
+        gateway.abort();
+    }
+
+    struct FileVerifier;
+
+    #[async_trait]
+    impl AcceptanceVerifier for FileVerifier {
+        async fn verify(
+            &self,
+            _task: &EvalTask,
+            workspace: &Path,
+            _final_text: &str,
+        ) -> Result<Verification> {
+            let content = std::fs::read_to_string(workspace.join("hello.txt")).ok();
+            let accepted = content.as_deref() == Some("hello from fixed mcp");
+            Ok(Verification {
+                accepted,
+                success_basis: "test_file_exists".into(),
+                failure_class: (!accepted).then(|| "file_missing".into()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local dsh and sujinn-tools-mcp; run manually with --ignored"]
+    async fn dsh_calls_fixed_mcp_tool() {
+        use sujinn_adapters::DshAdapter;
+        use sujinn_gateway::{GatewayConfig, GatewayState, MockToolCall, UsageLedger, router};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(dir.path().join("usage.db")).unwrap();
+        let state = GatewayState::new(
+            GatewayConfig {
+                model: "sujinn-dev".into(),
+                mock_reply: "tool completed".into(),
+                mock_tool_call: Some(MockToolCall {
+                    name: "mcp__sujinn-tools__file_write".into(),
+                    arguments: serde_json::json!({
+                        "path": "hello.txt",
+                        "content": "hello from fixed mcp"
+                    }),
+                }),
+                ..GatewayConfig::default()
+            },
+            ledger,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let base_url = format!("http://{address}");
+
+        let mcp_bin = std::env::var_os("SUJINN_TOOLS_MCP_BIN")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/debug/sujinn-tools-mcp");
+                path.is_file().then_some(path)
+            })
+            .expect("set SUJINN_TOOLS_MCP_BIN or build sujinn-tools-mcp");
+        let adapter = DshAdapter::new(dir.path().join("acp"), Arc::new(sujinn_adapters::AllowAll))
+            .with_provider(DshProviderConfig {
+                provider: "sujinn-gateway".into(),
+                base_url: format!("{base_url}/v1"),
+                model: "sujinn-dev".into(),
+                api_key_env: TASK_TOKEN_ENV.into(),
+                display_name: None,
+            });
+        let backend = DshEvalBackend::new(adapter, dir.path().join("runs"), Arc::new(FileVerifier))
+            .with_gateway(base_url)
+            .with_tool_mcp(mcp_bin, None)
+            .with_timeout(Duration::from_secs(30));
+        let request = RunRequest {
+            run_id: "fixed-mcp-run".into(),
+            task: EvalTask {
+                id: "fixed-mcp".into(),
+                family: "eval".into(),
+                title: "fixed mcp".into(),
+                prompt: "Create hello.txt using the fixed file_write tool.".into(),
+                input_files: vec![],
+                acceptance: "hello.txt exists".into(),
+                budget_micros: 10_000_000,
+                kind: crate::TaskKind::Main,
+            },
+            arm: crate::Arm::NoMemory,
+            repeat_index: 0,
+        };
+        let output = backend.run(request).await.unwrap();
+        assert_eq!(
+            output.outcome,
+            TaskOutcomeKind::Accepted,
+            "failure: {:?}",
+            output.failure_class
+        );
         gateway.abort();
     }
 }

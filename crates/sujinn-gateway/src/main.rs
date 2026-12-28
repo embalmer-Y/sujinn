@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
             mock_reply: cli.mock_reply,
             upstream_base_url: cli.upstream_url,
             upstream_api_key,
+            mock_tool_call: None,
         },
         ledger,
     )?;

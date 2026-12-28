@@ -147,6 +147,9 @@ pub struct GatewayConfig {
     pub mock_reply: String,
     pub upstream_base_url: Option<String>,
     pub upstream_api_key: Option<String>,
+    /// Mock 模式下的脚本化工具调用；第一次请求返回工具调用，看到 tool
+    /// 结果后返回 `mock_reply`。仅用于开发/集成测试。
+    pub mock_tool_call: Option<MockToolCall>,
 }
 
 impl Default for GatewayConfig {
@@ -156,8 +159,15 @@ impl Default for GatewayConfig {
             mock_reply: "sujinn dev gateway mock reply".into(),
             upstream_base_url: None,
             upstream_api_key: None,
+            mock_tool_call: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MockToolCall {
+    pub name: String,
+    pub arguments: Value,
 }
 
 #[derive(Clone)]
@@ -255,6 +265,19 @@ fn mock_chat(state: &GatewayState, token: &str, model: &str, body: &Value) -> Re
         );
     }
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let has_tool_result = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
+        });
+    if let Some(tool) = &state.config.mock_tool_call
+        && !has_tool_result
+    {
+        return mock_tool_chat(model, reply, tool, &usage, stream);
+    }
     if !stream {
         return Json(json!({
             "id": format!("chatcmpl-{}", Uuid::new_v4()),
@@ -294,6 +317,88 @@ fn mock_chat(state: &GatewayState, token: &str, model: &str, body: &Value) -> Re
                 "index": 0,
                 "delta": {},
                 "finish_reason": "stop"
+            }]
+        }),
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": usage.to_json()
+        }),
+    ];
+    let events: Vec<Result<Event, std::io::Error>> = chunks
+        .into_iter()
+        .map(|chunk| Ok(Event::default().data(chunk.to_string())))
+        .chain(std::iter::once(Ok(Event::default().data("[DONE]"))))
+        .collect();
+    Sse::new(futures_util::stream::iter(events)).into_response()
+}
+
+fn mock_tool_chat(
+    model: &str,
+    _reply: &str,
+    tool: &MockToolCall,
+    usage: &UsageCounts,
+    stream: bool,
+) -> Response {
+    let id = format!("chatcmpl-{}", Uuid::new_v4());
+    let created = now_seconds();
+    let call_id = format!("call_{}", Uuid::new_v4().simple());
+    let arguments = tool.arguments.to_string();
+    if !stream {
+        return Json(json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": tool.name, "arguments": arguments}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": usage.to_json()
+        }))
+        .into_response();
+    }
+    let chunks = [
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": tool.name, "arguments": arguments}
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "tool_calls"
             }]
         }),
         json!({

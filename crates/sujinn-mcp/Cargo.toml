@@ -9,10 +9,16 @@ description = "sujinn 给主 Bot 用的 MCP 服务器（stdio）：管理 Bot、
 name = "sujinn-mcp"
 path = "src/main.rs"
 
+[[bin]]
+name = "sujinn-tools-mcp"
+path = "src/tools_mcp.rs"
+
 [dependencies]
 sujinn-proto = { workspace = true }
 sujinn-client = { workspace = true }
+sujinn-engine = { workspace = true }
 anyhow = { workspace = true }
+clap = { workspace = true }
 rmcp = { version = "3.17", features = ["server", "transport-io", "macros"] }
 schemars = "1"
 serde = { workspace = true }

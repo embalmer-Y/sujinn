@@ -77,6 +77,19 @@ pub fn prepare_launch_with_provider(
     permission: Permission,
     provider: Option<&DshProviderConfig>,
 ) -> std::io::Result<DshLaunch> {
+    prepare_launch_full(base_dir, id, system_prompt, permission, provider, false)
+}
+
+/// 完整启动选项；`disable_native_tools` 用于把 DSH 的工具面裁剪为只保留
+/// MCP/固定工具（v2 Worker 使用）。旧 v1 流程默认保持原生工具。
+pub fn prepare_launch_full(
+    base_dir: &Path,
+    id: &str,
+    system_prompt: &str,
+    permission: Permission,
+    provider: Option<&DshProviderConfig>,
+    disable_native_tools: bool,
+) -> std::io::Result<DshLaunch> {
     let dir = base_dir.join(id);
     std::fs::create_dir_all(&dir)?;
     make_private_dir(&dir)?;
@@ -96,6 +109,47 @@ pub fn prepare_launch_with_provider(
         },
         { "id": "acp", "inject": ["acpAppStartup", "sujinnPermissions"] }
     ]);
+    if disable_native_tools {
+        // 只保留 sujinn 固定工具（经 MCP 暴露）。这些 id 来自 dsh-base /
+        // acp 默认配置，逐项禁用 DSH 自带的 shell、文件、Web、技能、子代理、
+        // 工作流、待办、目标和提问工具。MCP 工具不是这些插件，不受影响。
+        const NATIVE_TOOL_PLUGINS: &[&str] = &[
+            "tool-bash",
+            "tool-pwsh",
+            "tool-jobs",
+            "tool-fs",
+            "tool-fs-search",
+            "tool-skill",
+            "tool-web",
+            "tool-subagent",
+            "tool-subagent-fork",
+            "tool-subagent-control",
+            "tool-agent-team",
+            "tool-workflow",
+            "tool-todo",
+            "tool-goal",
+            "skill",
+            "skill-filesystem",
+            "upstream-skills",
+            "agent-instructions",
+            "web",
+            "web-search-deepseek",
+            "web-deepseek-api",
+            "web-fetch-http",
+            "user-questions",
+            "plan-mode",
+            "goal",
+            "goal-round-driver",
+            "command-goal",
+            "commands",
+        ];
+        let entries = patch_source
+            .as_array_mut()
+            .expect("launch patch is an array");
+        for id in NATIVE_TOOL_PLUGINS {
+            entries.push(serde_json::json!({ "id": id, "disabled": true }));
+        }
+    }
     if let Some(provider) = provider {
         let provider_id = provider.provider.clone();
         let base_url = provider.base_url.clone();
@@ -339,6 +393,47 @@ mod tests {
             .expect("acp config override");
         assert_eq!(acp["config"]["provider"], "sujinn-gateway");
         assert_eq!(acp["config"]["model"], "dev-model");
+        launch.cleanup();
+    }
+
+    #[test]
+    fn fixed_tools_patch_disables_native_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = prepare_launch_full(
+            dir.path(),
+            "attempt-tools",
+            "test prompt",
+            Permission::Write,
+            None,
+            true,
+        )
+        .unwrap();
+        let patch: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(launch.patch_path()).unwrap()).unwrap();
+        let entries = patch.as_array().unwrap();
+        for id in [
+            "tool-bash",
+            "tool-fs",
+            "tool-web",
+            "tool-subagent",
+            "tool-workflow",
+            "tool-todo",
+            "tool-goal",
+            "user-questions",
+        ] {
+            let entry = entries
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap_or_else(|| panic!("missing disable for {id}"));
+            assert_eq!(entry["disabled"], true, "{id}");
+        }
+        // 权限插件仍然禁用，MCP 工具注册表保留。
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["id"] == "permission" && entry["disabled"] == true)
+        );
+        assert!(!entries.iter().any(|entry| entry["id"] == "tools"));
         launch.cleanup();
     }
 }

@@ -54,6 +54,7 @@ pub struct DshAdapter {
     launch_base: PathBuf,
     decider: Arc<dyn PermissionDecider>,
     provider: Option<DshProviderConfig>,
+    fixed_tools: bool,
 }
 
 impl DshAdapter {
@@ -67,6 +68,7 @@ impl DshAdapter {
             launch_base: launch_base.into(),
             decider,
             provider: None,
+            fixed_tools: false,
         }
     }
 
@@ -78,6 +80,12 @@ impl DshAdapter {
     /// 用自定义 OpenAI 兼容网关作为 DSH 模型 provider。
     pub fn with_provider(mut self, provider: DshProviderConfig) -> Self {
         self.provider = Some(provider);
+        self
+    }
+
+    /// 裁剪 DSH 原生工具面，只保留 MCP/固定工具（v2 Worker）。
+    pub fn with_fixed_tools(mut self) -> Self {
+        self.fixed_tools = true;
         self
     }
 }
@@ -125,12 +133,13 @@ impl AgentAdapter for DshAdapter {
 
     async fn start(&self, req: WorkerRequest) -> anyhow::Result<WorkerHandle> {
         let id = format!("{}-{}", req.subtask_id, uuid::Uuid::new_v4().simple());
-        let launch = launch::prepare_launch_with_provider(
+        let launch = launch::prepare_launch_full(
             &self.launch_base,
             &id,
             &req.system_prompt,
             req.permission,
             self.provider.as_ref(),
+            self.fixed_tools,
         )?;
         let command = self.command.clone();
         let decider = self.decider.clone();
