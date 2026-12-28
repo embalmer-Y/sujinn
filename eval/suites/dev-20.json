@@ -1,0 +1,692 @@
+{
+  "name": "dev-20",
+  "version": "dev-2026-12-28",
+  "description": "20 个开发/调参任务（5 族各 4），与 40+8 测试集实例隔离，只用于调 B 和构建候选经验库，不进入最终测试报告。",
+  "k": 1,
+  "arms": [
+    "no_memory",
+    "experience",
+    "equal_budget_retry",
+    "selective_injection"
+  ],
+  "tasks": [
+    {
+      "id": "dev-fc01-merge",
+      "family": "file_convert",
+      "title": "开发：合并两份 PDF",
+      "prompt": "把 dev_a.pdf 和 dev_b.pdf 按该顺序合并成 dev_merged.pdf。",
+      "acceptance": "dev_merged.pdf 共 3 页，页序为 DEV-A1、DEV-A2、DEV-B1。",
+      "acceptance_script": "verify_file_convert.py",
+      "acceptance_params": {
+        "output": "dev_merged.pdf",
+        "expected_pages": 3,
+        "page_markers": [
+          "DEV-A1",
+          "DEV-A2",
+          "DEV-B1"
+        ]
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_a.pdf",
+        "dev_b.pdf"
+      ],
+      "fixture_dir": "dev-fc01-merge",
+      "kind": "main"
+    },
+    {
+      "id": "dev-fc02-docx-md",
+      "family": "file_convert",
+      "title": "开发：DOCX 转 Markdown",
+      "prompt": "将 dev_memo.docx 转为 dev_memo.md，保留供应商和联系人信息。",
+      "acceptance": "dev_memo.md 包含供应商、到货和王五。",
+      "acceptance_script": "verify_file_convert.py",
+      "acceptance_params": {
+        "output": "dev_memo.md",
+        "must_include": [
+          "供应商",
+          "到货",
+          "王五"
+        ]
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_memo.docx"
+      ],
+      "fixture_dir": "dev-fc02-docx-md",
+      "kind": "main"
+    },
+    {
+      "id": "dev-fc03-xlsx-csv",
+      "family": "file_convert",
+      "title": "开发：XLSX 转 CSV",
+      "prompt": "把 dev_orders.xlsx 的 Orders 表导出为 dev_orders.csv，保留表头和全部行。",
+      "acceptance": "dev_orders.csv 有三行数据。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_orders.csv",
+        "header": [
+          "编号",
+          "客户",
+          "金额"
+        ],
+        "rows": [
+          [
+            "D1",
+            "甲",
+            "120"
+          ],
+          [
+            "D2",
+            "乙",
+            "240"
+          ],
+          [
+            "D3",
+            "丙",
+            "360"
+          ]
+        ]
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_orders.xlsx"
+      ],
+      "fixture_dir": "dev-fc03-xlsx-csv",
+      "kind": "main"
+    },
+    {
+      "id": "dev-fc04-pdf-docx",
+      "family": "file_convert",
+      "title": "开发：PDF 转 DOCX",
+      "prompt": "将 dev_brief.pdf 转为 dev_brief.docx，保留标题和预算。",
+      "acceptance": "dev_brief.docx 包含 Dev 项目简报和 8 万元。",
+      "acceptance_script": "verify_file_convert.py",
+      "acceptance_params": {
+        "output": "dev_brief.docx",
+        "must_include": [
+          "Dev 项目简报",
+          "8 万元"
+        ]
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_brief.pdf"
+      ],
+      "fixture_dir": "dev-fc04-pdf-docx",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sp01-dedupe-clean",
+      "family": "spreadsheet_cleanup",
+      "title": "开发：订单去重",
+      "prompt": "清理 dev_orders.csv：删除缺少 id/customer 的行和完全重复的行，输出 dev_clean.xlsx 的 DevOrders 表，保留原列顺序。",
+      "acceptance": "DevOrders 表有 4 行有效订单。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_clean.xlsx",
+        "sheet": "DevOrders",
+        "header": [
+          "id",
+          "customer",
+          "amount",
+          "note"
+        ],
+        "rows": [
+          [
+            "1",
+            "A",
+            "100",
+            "ok"
+          ],
+          [
+            "2",
+            "B",
+            "200",
+            ""
+          ],
+          [
+            "3",
+            "D",
+            "400",
+            "ok"
+          ],
+          [
+            "5",
+            "E",
+            "600",
+            "ok"
+          ]
+        ],
+        "exact_sheets": true
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_orders.csv"
+      ],
+      "fixture_dir": "dev-sp01-dedupe-clean",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sp02-totals",
+      "family": "spreadsheet_cleanup",
+      "title": "开发：客户合计",
+      "prompt": "读取 dev_sales.csv，按 customer 汇总 amount，写入 dev_totals.xlsx 的 Totals 表，列为 customer,total。",
+      "acceptance": "甲 400、乙 200、丙 50。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_totals.xlsx",
+        "sheet": "Totals",
+        "header": [
+          "customer",
+          "total"
+        ],
+        "rows": [
+          [
+            "甲",
+            "400"
+          ],
+          [
+            "乙",
+            "200"
+          ],
+          [
+            "丙",
+            "50"
+          ]
+        ]
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_sales.csv"
+      ],
+      "fixture_dir": "dev-sp02-totals",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sp03-filter",
+      "family": "spreadsheet_cleanup",
+      "title": "开发：筛选有效交易",
+      "prompt": "读取 dev_tx.xlsx 的 Transactions 表，只保留 status 为 paid 且 amount 大于 0 的行，输出 dev_valid.xlsx 的 Valid 表。",
+      "acceptance": "只保留 T1 和 T3。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_valid.xlsx",
+        "sheet": "Valid",
+        "header": [
+          "id",
+          "status",
+          "amount"
+        ],
+        "rows": [
+          [
+            "T1",
+            "paid",
+            "10"
+          ],
+          [
+            "T3",
+            "paid",
+            "4"
+          ]
+        ]
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_tx.xlsx"
+      ],
+      "fixture_dir": "dev-sp03-filter",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sp04-rank",
+      "family": "spreadsheet_cleanup",
+      "title": "开发：排序并编号",
+      "prompt": "读取 dev_scores.csv，按 score 降序、同分按 name 升序，添加从 1 开始的 rank 列，输出 dev_ranked.xlsx 的 Ranked 表，列为 rank,name,score。",
+      "acceptance": "顺序为 K1、L2、M3、J4。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_ranked.xlsx",
+        "sheet": "Ranked",
+        "header": [
+          "rank",
+          "name",
+          "score"
+        ],
+        "rows": [
+          [
+            "1",
+            "K",
+            "95"
+          ],
+          [
+            "2",
+            "L",
+            "95"
+          ],
+          [
+            "3",
+            "M",
+            "88"
+          ],
+          [
+            "4",
+            "J",
+            "77"
+          ]
+        ],
+        "order_sensitive": true
+      },
+      "budget_micros": 400000,
+      "input_files": [
+        "dev_scores.csv"
+      ],
+      "fixture_dir": "dev-sp04-rank",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rc01-manifest",
+      "family": "receipt_archive",
+      "title": "开发：票据清单与归档",
+      "prompt": "读取 3 张票据，生成 dev_manifest.csv（列 file,date,merchant,category,amount），并按类别复制到 archive/<类别>/，类别为交通/餐饮/住宿。",
+      "acceptance": "清单三行正确，票据归档到对应类别。",
+      "acceptance_script": "verify_receipts.py",
+      "acceptance_params": {
+        "manifest": {
+          "output": "dev_manifest.csv",
+          "columns": [
+            "file",
+            "date",
+            "merchant",
+            "category",
+            "amount"
+          ],
+          "rows": [
+            [
+              "dev_r1.pdf",
+              "2026-04-02",
+              "地铁卡",
+              "交通",
+              "10"
+            ],
+            [
+              "dev_r2.pdf",
+              "2026-04-03",
+              "面馆",
+              "餐饮",
+              "28"
+            ],
+            [
+              "dev_r3.pdf",
+              "2026-04-04",
+              "青年旅舍",
+              "住宿",
+              "150"
+            ]
+          ]
+        },
+        "folders": [
+          "archive/交通/dev_r1.pdf",
+          "archive/餐饮/dev_r2.pdf",
+          "archive/住宿/dev_r3.pdf"
+        ]
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_r1.pdf",
+        "dev_r2.pdf",
+        "dev_r3.pdf"
+      ],
+      "fixture_dir": "dev-rc01-manifest",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rc02-duplicates",
+      "family": "receipt_archive",
+      "title": "开发：票据去重",
+      "prompt": "比较工作区中的票据内容，生成 dev_dupes.csv（列 file1,file2），只列出完全相同的文件。",
+      "acceptance": "只有 dev_d1.pdf 和 dev_d2.pdf 一对。",
+      "acceptance_script": "verify_receipts.py",
+      "acceptance_params": {
+        "duplicates": {
+          "output": "dev_dupes.csv",
+          "columns": [
+            "file1",
+            "file2"
+          ],
+          "rows": [
+            [
+              "dev_d1.pdf",
+              "dev_d2.pdf"
+            ]
+          ]
+        }
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_d1.pdf",
+        "dev_d2.pdf",
+        "dev_d3.pdf"
+      ],
+      "fixture_dir": "dev-rc02-duplicates",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rc03-month",
+      "family": "receipt_archive",
+      "title": "开发：只归档五月票据",
+      "prompt": "只处理 2026-05 的票据，生成 dev_may_manifest.csv（列 file,date,merchant,category,amount），并把符合条件的票据复制到 archive/ 下保持原文件名；不要归档其他月份。",
+      "acceptance": "只包含五月票据，四月票据不出现在清单和归档目录。",
+      "acceptance_script": "verify_receipts.py",
+      "acceptance_params": {
+        "manifest": {
+          "output": "dev_may_manifest.csv",
+          "columns": [
+            "file",
+            "date",
+            "merchant",
+            "category",
+            "amount"
+          ],
+          "rows": [
+            [
+              "dev_m1.pdf",
+              "2026-05-01",
+              "地铁卡",
+              "交通",
+              "6"
+            ],
+            [
+              "dev_m2.pdf",
+              "2026-05-05",
+              "面包店",
+              "餐饮",
+              "15"
+            ],
+            [
+              "dev_m4.pdf",
+              "2026-05-10",
+              "酒店",
+              "住宿",
+              "260"
+            ]
+          ]
+        },
+        "folders": [
+          "archive/dev_m1.pdf",
+          "archive/dev_m2.pdf",
+          "archive/dev_m4.pdf"
+        ],
+        "files_absent": [
+          "archive/dev_m3.pdf"
+        ]
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_m1.pdf",
+        "dev_m2.pdf",
+        "dev_m3.pdf",
+        "dev_m4.pdf"
+      ],
+      "fixture_dir": "dev-rc03-month",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rc04-merge",
+      "family": "receipt_archive",
+      "title": "开发：按日期合并票据",
+      "prompt": "读取 3 张票据，按日期升序合并为 dev_receipts_merged.pdf。",
+      "acceptance": "合并 PDF 共 3 页，顺序为地铁卡、出租车、酒店。",
+      "acceptance_script": "verify_receipts.py",
+      "acceptance_params": {
+        "merged_pdf": {
+          "output": "dev_receipts_merged.pdf",
+          "page_markers": [
+            "地铁卡",
+            "出租车",
+            "酒店"
+          ]
+        }
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_s1.pdf",
+        "dev_s2.pdf",
+        "dev_s3.pdf"
+      ],
+      "fixture_dir": "dev-rc04-merge",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rs01-summarize-two",
+      "family": "research_draft",
+      "title": "开发：两份资料简报",
+      "prompt": "阅读 dev_src_a.md 和 dev_src_b.md，写 dev_brief.md，包含两条关键结论并标注来源文件名。",
+      "acceptance": "包含文件内容、审批，并引用两份资料。",
+      "acceptance_script": "verify_text.py",
+      "acceptance_params": {
+        "output": "dev_brief.md",
+        "required_keywords": [
+          "文件内容",
+          "审批"
+        ],
+        "required_sources": [
+          "dev_src_a.md",
+          "dev_src_b.md"
+        ],
+        "min_chars": 30
+      },
+      "budget_micros": 800000,
+      "input_files": [
+        "dev_src_a.md",
+        "dev_src_b.md"
+      ],
+      "fixture_dir": "dev-rs01-summarize-two",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rs02-pdf-question",
+      "family": "research_draft",
+      "title": "开发：从 PDF 回答问题",
+      "prompt": "阅读 dev_report.pdf，回答留存率目标是多少，把答案写入 dev_answer.md，并标注来源文件名。",
+      "acceptance": "答案包含 42% 和 dev_report.pdf。",
+      "acceptance_script": "verify_text.py",
+      "acceptance_params": {
+        "output": "dev_answer.md",
+        "required_keywords": [
+          "42%"
+        ],
+        "required_sources": [
+          "dev_report.pdf"
+        ]
+      },
+      "budget_micros": 800000,
+      "input_files": [
+        "dev_report.pdf"
+      ],
+      "fixture_dir": "dev-rs02-pdf-question",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rs03-actions",
+      "family": "research_draft",
+      "title": "开发：会议行动项",
+      "prompt": "阅读 dev_meeting.txt，写 dev_actions.md，提取决定和行动项，并标注来源文件名。",
+      "acceptance": "包含赵六、钱七、合同、客户。",
+      "acceptance_script": "verify_text.py",
+      "acceptance_params": {
+        "output": "dev_actions.md",
+        "required_keywords": [
+          "赵六",
+          "钱七",
+          "合同",
+          "客户"
+        ],
+        "required_sources": [
+          "dev_meeting.txt"
+        ]
+      },
+      "budget_micros": 800000,
+      "input_files": [
+        "dev_meeting.txt"
+      ],
+      "fixture_dir": "dev-rs03-actions",
+      "kind": "main"
+    },
+    {
+      "id": "dev-rs04-docx-brief",
+      "family": "research_draft",
+      "title": "开发：DOCX 要点整理",
+      "prompt": "阅读 dev_source.docx，整理成 dev_brief.docx，写出目标和预算并标注来源文件名。",
+      "acceptance": "包含华南、20 万和 dev_source.docx。",
+      "acceptance_script": "verify_text.py",
+      "acceptance_params": {
+        "output": "dev_brief.docx",
+        "required_keywords": [
+          "华南",
+          "20 万"
+        ],
+        "required_sources": [
+          "dev_source.docx"
+        ]
+      },
+      "budget_micros": 800000,
+      "input_files": [
+        "dev_source.docx"
+      ],
+      "fixture_dir": "dev-rs04-docx-brief",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sf01-overdue",
+      "family": "scheduled_followup",
+      "title": "开发：逾期任务",
+      "prompt": "今天是 2026-05-26。读取 dev_tasks.xlsx，列出 due 早于今天且 status 为 open 的任务，写入 dev_overdue.csv（列 task,owner,due）。",
+      "acceptance": "只包含 A 和 C。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_overdue.csv",
+        "header": [
+          "task",
+          "owner",
+          "due"
+        ],
+        "rows": [
+          [
+            "A",
+            "甲",
+            "2026-05-22"
+          ],
+          [
+            "C",
+            "丙",
+            "2026-05-20"
+          ]
+        ]
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_tasks.xlsx"
+      ],
+      "fixture_dir": "dev-sf01-overdue",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sf02-followups",
+      "family": "scheduled_followup",
+      "title": "开发：会议行动项表",
+      "prompt": "读取 dev_meeting.md，把行动项转换为 dev_followups.csv（列 owner,item,due），只保留行动项。",
+      "acceptance": "包含孙八/完成报告/2026-05-27 和周九/联系客户/2026-05-29。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_followups.csv",
+        "header": [
+          "owner",
+          "item",
+          "due"
+        ],
+        "rows": [
+          [
+            "孙八",
+            "完成报告",
+            "2026-05-27"
+          ],
+          [
+            "周九",
+            "联系客户",
+            "2026-05-29"
+          ]
+        ]
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_meeting.md"
+      ],
+      "fixture_dir": "dev-sf02-followups",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sf03-weekly",
+      "family": "scheduled_followup",
+      "title": "开发：周摘要",
+      "prompt": "根据 dev_week.md 写 dev_weekly.md，列出三项待跟进事项并标注来源文件。",
+      "acceptance": "包含吴总、报价、发票。",
+      "acceptance_script": "verify_text.py",
+      "acceptance_params": {
+        "output": "dev_weekly.md",
+        "required_keywords": [
+          "吴总",
+          "报价",
+          "发票"
+        ],
+        "required_sources": [
+          "dev_week.md"
+        ],
+        "min_chars": 20
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_week.md"
+      ],
+      "fixture_dir": "dev-sf03-weekly",
+      "kind": "main"
+    },
+    {
+      "id": "dev-sf04-unpaid",
+      "family": "scheduled_followup",
+      "title": "开发：逾期未付发票",
+      "prompt": "今天是 2026-05-26。读取 dev_invoices.csv，列出 status 为 unpaid 且 due 早于今天的发票，写入 dev_unpaid.csv（列 invoice,customer,amount,due）。",
+      "acceptance": "只包含 I2 和 I3。",
+      "acceptance_script": "verify_table.py",
+      "acceptance_params": {
+        "output": "dev_unpaid.csv",
+        "header": [
+          "invoice",
+          "customer",
+          "amount",
+          "due"
+        ],
+        "rows": [
+          [
+            "I2",
+            "B",
+            "200",
+            "2026-05-10"
+          ],
+          [
+            "I3",
+            "C",
+            "300",
+            "2026-05-25"
+          ]
+        ]
+      },
+      "budget_micros": 500000,
+      "input_files": [
+        "dev_invoices.csv"
+      ],
+      "fixture_dir": "dev-sf04-unpaid",
+      "kind": "main"
+    }
+  ]
+}

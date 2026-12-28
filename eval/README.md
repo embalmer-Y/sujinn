@@ -2,8 +2,11 @@
 
 - `suites/r0-main.json`：40 个主任务（文件转换、表格整理、票据归档、资料调研、定时摘要/跟进各 8 个）+ 8 个边界任务；K=8、四臂，共 1536 次计划运行。
 - `fixtures/<task-id>/`：合成夹具，不含真实客户数据。
+- `suites/dev-20.json`：20 个开发/调参任务（5 族各 4 个，K=1）；与 40+8 测试集实例隔离，不能进入最终测试报告。
+- `dev_fixtures/<task-id>/`：开发任务夹具。
 - `acceptance/`：独立 Python 验收器；输入 JSON，输出 `{accepted, success_basis, failure_class, checks}`。
 - `build_r0.py`：重建夹具和 `r0-main.json` 的生成脚本。
+- `build_dev.py`：重建开发夹具和 `dev-20.json` 的生成脚本。
 
 预算在 `build_r0.py` 中按任务族暂定，尚未按真实模型价格和首轮运行校准；在正式实验前必须冻结预算、模型、价格表、工具和 harness 版本，并记录到报告里。
 
@@ -14,6 +17,28 @@ python3 eval/build_r0.py
 python3 eval/test_acceptance.py
 cargo run -p sujinn-eval -- validate eval/suites/r0-main.json
 ```
+
+开发任务自检：
+
+```bash
+python3 eval/build_dev.py
+python3 eval/test_acceptance.py eval/suites/dev-20.json eval/dev_fixtures
+cargo run -p sujinn-eval -- validate eval/suites/dev-20.json
+```
+
+用开发任务调 B 的示例（需要候选经验库和真实模型/价格表）：
+
+```bash
+./target/debug/sujinn-eval run eval/suites/dev-20.json \
+  --out eval/dev-runs/<candidate> \
+  --fixture-root eval/dev_fixtures \
+  --gateway-url http://127.0.0.1:8787 \
+  --price-file eval/prices/<frozen>.json \
+  --experience eval/experience/<candidate>.json \
+  --arm B --provider sujinn-gateway --model sujinn-dev
+```
+
+调完 B 后冻结经验库，再对 `r0-main.json` 做最终四臂评估。不要用 `dev-20` 的结果作为最终测试集结论。
 
 执行一次评测（把任务→臂→重复串起来，DSH 通过开发网关调用模型）：
 
@@ -58,8 +83,8 @@ smoke 子集示例：
 - **C**：无经验；最多 4 次新会话，复用同一任务工作区和同一任务预算；成功即停，累计成本达到预算后不再开新会话。每次尝试有独立的 `SUJINN_TASK_TOKEN`，成本按各次网关用量求和。
 - **D**：同任务族且任务提示命中卡片触发词时才注入；当前是单轮 Worker 下的相关性门控近似，不是多轮/阶段切换门控。
 
-每次 run 的 `attempts` 记录实际 worker 会话数；报告给出 `worker_attempts` 和 `retry_rate`。经验库格式见 `eval/experience/smoke-synthetic.json`。该文件是**仅用于管道测试的合成卡**，不是 20 个开发任务构建的验证经验库；正式 R0 前必须用 20 个开发任务构建并冻结真实经验库，经验集与测试集实例隔离。
+每次 run 的 `attempts` 记录实际 worker 会话数；报告给出 `worker_attempts` 和 `retry_rate`。经验库格式见 `eval/experience/smoke-synthetic.json`。该文件是**仅用于管道测试的合成卡**，不是开发任务构建的验证经验库；正式 R0 前必须用 `dev-20` 构建并冻结真实经验库，经验集与测试集实例隔离。当前 `dev-20` 的夹具和验收已完成，但经验抽取/构建仍需真实模型运行。
 
 报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。
 
-任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式预注册前还需要：真实模型/价格表/预算校准、20 个开发任务与冻结经验库、以及 B/D 经验注入的对照验证。
+任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式预注册前还需要：真实模型/价格表/预算校准、由 `dev-20` 构建并冻结的真实经验库、以及 B/D 经验注入的对照验证。

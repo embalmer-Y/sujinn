@@ -274,7 +274,7 @@ V_run = (¥, token_in, token_out, cache_read, cache_write, reasoning,
 - 20 个开发任务调 B；最终测试集只评估，不调参。经验集与测试集实例隔离；测试期间冻结记忆库，不允许验收标签写入。
 - 设备：至少低/中/高三档各一台；记录 build/内核/Android 版本；VIP 模块关闭；环境、充电、电量、亮度、温度控制在协议内。
 
-**R0 实现注记（2026-12-28）**：四臂已接入 `DshEvalBackend`。B 注入同任务族冻结库 top-2 卡片到任务提示；D 在同族且提示命中触发词时注入（当前为单轮 Worker 下的相关性门控近似，多轮/阶段切换门控待补）；C 使用同一任务工作区、最多 4 次新会话、共享任务预算，每次会话使用独立任务令牌并按网关用量累加成本；A/B/D 各 1 次会话。每次 run 记录 `attempts`，报告给 `worker_attempts` 与 `retry_rate`。I/O 顺序仍为 task→arm→repeat；当前只有 48 个测试任务，20 个开发任务和由它们构建的冻结经验库尚未完成；`eval/experience/smoke-synthetic.json` 仅用于管道联调，不能用于 R0 结论。
+**R0 实现注记（2026-12-28）**：四臂已接入 `DshEvalBackend`。B 注入同任务族冻结库 top-2 卡片到任务提示；D 在同族且提示命中触发词时注入（当前为单轮 Worker 下的相关性门控近似，多轮/阶段切换门控待补）；C 使用同一任务工作区、最多 4 次新会话、共享任务预算，每次会话使用独立任务令牌并按网关用量累加成本；A/B/D 各 1 次会话。每次 run 记录 `attempts`，报告给 `worker_attempts` 与 `retry_rate`。I/O 顺序仍为 task→arm→repeat。测试集是 48 个任务；另有 20 个实例隔离的开发任务（`eval/suites/dev-20.json`，K=1）用于调 B 和构建候选经验库。冻结真实经验库尚未由开发任务运行构建；`eval/experience/smoke-synthetic.json` 仅用于管道联调，不能用于 R0 结论。
 
 ### 6.2 统计
 

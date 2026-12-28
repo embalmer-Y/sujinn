@@ -350,4 +350,28 @@ mod tests {
         assert_eq!(families.len(), 5);
         assert!(families.values().all(|count| *count == 8), "{families:?}");
     }
+
+    #[test]
+    fn dev_suite_has_twenty_instance_isolated_tasks() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/suites");
+        let dev = EvalSuite::from_path(base.join("dev-20.json")).unwrap();
+        let r0 = EvalSuite::from_path(base.join("r0-main.json")).unwrap();
+        assert_eq!(dev.tasks.len(), 20);
+        assert_eq!(dev.k, 1);
+        assert_eq!(dev.arms, Arm::ALL.to_vec());
+        let r0_ids: HashSet<&str> = r0.tasks.iter().map(|task| task.id.as_str()).collect();
+        let mut families = std::collections::BTreeMap::new();
+        for task in &dev.tasks {
+            *families.entry(task.family.clone()).or_insert(0) += 1;
+            assert!(
+                !r0_ids.contains(task.id.as_str()),
+                "dev task {} overlaps the test set",
+                task.id
+            );
+            assert!(task.fixture_dir.is_some(), "{} lacks fixtures", task.id);
+            assert!(task.acceptance_script.is_some());
+        }
+        assert_eq!(families.len(), 5);
+        assert!(families.values().all(|count| *count == 4), "{families:?}");
+    }
 }

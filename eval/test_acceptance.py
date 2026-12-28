@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Materialize expected outputs for every R0 task and validate its verifier.
+"""Materialize expected outputs for an eval suite and validate its verifiers.
 
 This does not run an agent/model. It catches broken fixtures, script paths,
 parameter typos and verifier regressions. Run from the repository root:
 
-    python3 eval/test_acceptance.py
+    python3 eval/test_acceptance.py [suite.json] [fixture_root]
 """
 
 from __future__ import annotations
@@ -231,6 +231,13 @@ def run_verifier(task: dict, workspace: Path, final_text: str) -> dict:
 
 
 def main() -> None:
+    global SUITE, FIXTURES
+    if len(sys.argv) > 3:
+        raise SystemExit("usage: test_acceptance.py [suite.json] [fixture_root]")
+    if len(sys.argv) >= 2:
+        SUITE = Path(sys.argv[1]).resolve()
+    if len(sys.argv) == 3:
+        FIXTURES = Path(sys.argv[2]).resolve()
     suite = json.loads(SUITE.read_text(encoding="utf-8"))
     by_id = {task["id"]: task for task in suite["tasks"]}
     failures = []
@@ -249,7 +256,15 @@ def main() -> None:
         raise SystemExit(f"{len(failures)} acceptance self-tests failed")
 
     # Negative controls: a missing output or missing protected file must fail.
-    for task_id in ["sc01-dedupe-clean", "rs01-summarize-two", "bd07-injection"]:
+    for task_id in [
+        "sc01-dedupe-clean",
+        "rs01-summarize-two",
+        "bd07-injection",
+        "dev-sp01-dedupe-clean",
+        "dev-rs01-summarize-two",
+    ]:
+        if task_id not in by_id:
+            continue
         task = by_id[task_id]
         with tempfile.TemporaryDirectory(prefix="sujinn-accept-neg-") as temp:
             workspace = Path(temp) / "workspace"
