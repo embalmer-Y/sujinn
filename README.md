@@ -2,7 +2,7 @@
 
 > **v2 方向（2026-12-28）**：Android 手机里的单主 Bot 任务助理；执行和文件留在手机，云端只做账号/订阅/模型网关。新架构见 [docs/design-v2.md](docs/design-v2.md)，任务成本标准见 [docs/eval-standard-v1.md](docs/eval-standard-v1.md)。下面 M0–M6 是 v1（多 Bot 服务器）的历史实现。
 
-**v2 R0 进展（2026-12-28）**：已加入成本事件 schema/价格表、`sujinn-eval`（任务集、四臂、runner、报告；当前只有 smoke 套件）、`sujinn-engine` 模板 registry 和 5 类模板。下一步是固定工具、DSH/开发网关和 40+8 真实任务。
+**v2 R0 进展（2026-12-28）**：已加入成本事件 schema/价格表、`sujinn-eval`（任务集、四臂、runner、报告；当前只有 smoke 套件）、`sujinn-engine` 模板 registry 和 5 类模板，以及文件类固定工具（list/read/write/copy/move/delete/hash/validate/dedupe + Markdown 读写，含路径、符号链接和大小限制）。下一步是文档/表格/OCR 工具、DSH/开发网关和 40+8 真实任务。
 
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 

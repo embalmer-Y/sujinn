@@ -4,8 +4,10 @@
 //! 后续从旧的 `sujinn-server` 迁入。
 
 pub mod template;
+pub mod tools;
 
 pub use template::{
     AcceptanceSpec, BudgetSpec, InputSlot, InputSlotKind, Template, TemplateRegistry, TemplateStep,
     UiCopy,
 };
+pub use tools::{ApprovalPolicy, TOOL_SPECS, ToolError, ToolLimits, ToolSpec, Toolbox};
