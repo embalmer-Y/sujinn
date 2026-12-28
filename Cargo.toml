@@ -10,6 +10,7 @@ members = [
   "crates/sujinn-cli",
   "crates/sujinn-eval",
   "crates/sujinn-engine",
+  "crates/sujinn-gateway",
 ]
 
 [workspace.package]

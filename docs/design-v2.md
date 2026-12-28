@@ -350,6 +350,7 @@ sujinn/
     sujinn-core/         存储、事件、记忆、设置、审批、成本、任务（重构）
     sujinn-adapters/     AgentBackend 接口、DSH ACP、其他后端适配、云网关客户端、stub（重构）
     sujinn-engine/       RPC/Lead/Task/Template/Verify/Worker（由 server 改）
+    sujinn-gateway/      R0 开发模型网关（OpenAI 兼容 mock/proxy、SSE、用量账本）
     sujinn-mcp/          Lead/worker 的受限工具
     sujinn-eval/         评测 runner/report
     sujinn-cli/          开发/运维/评测 CLI
