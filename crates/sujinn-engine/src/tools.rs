@@ -178,6 +178,11 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         description: "把 staging 内 PDF 渲染为 PNG/JPG",
         approval: ApprovalPolicy::WhenOverwriting,
     },
+    ToolSpec {
+        id: "document.convert",
+        description: "在 staging 内转换 PDF/DOCX/XLSX/PPTX/CSV/MD/TXT 文档",
+        approval: ApprovalPolicy::WhenOverwriting,
+    },
 ];
 
 /// 需要 Python 文档工具运行时的工具 id。
@@ -194,6 +199,7 @@ pub const PYTHON_TOOL_IDS: &[&str] = &[
     "pdf.write",
     "pdf.merge",
     "pdf.render",
+    "document.convert",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1272,6 +1278,71 @@ with open(sys.argv[1], "wb") as handle:
 
         let error = toolbox.call("pdf.write", args, false).unwrap_err();
         assert!(matches!(error, ToolError::ApprovalRequired(_)));
+    }
+
+    #[test]
+    fn document_convert_handles_text_and_table_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbox = python_tools(dir.path());
+
+        toolbox
+            .call(
+                "docx.write",
+                json!({
+                    "path": "note.docx",
+                    "paragraphs": ["票据归档说明"]
+                }),
+                false,
+            )
+            .unwrap();
+        toolbox
+            .call(
+                "document.convert",
+                json!({"input": "note.docx", "output": "note.pdf"}),
+                false,
+            )
+            .unwrap();
+        let pdf = toolbox
+            .call("pdf.read", json!({"path": "note.pdf"}), false)
+            .unwrap();
+        assert!(pdf["pages"][0]["text"].as_str().unwrap().contains("票据"));
+
+        toolbox
+            .call(
+                "xlsx.write",
+                json!({
+                    "path": "book.xlsx",
+                    "sheets": [{
+                        "name": "Orders",
+                        "rows": [["name", "amount"], ["A", 1], ["B", 2]]
+                    }]
+                }),
+                false,
+            )
+            .unwrap();
+        toolbox
+            .call(
+                "document.convert",
+                json!({"input": "book.xlsx", "output": "orders.csv"}),
+                false,
+            )
+            .unwrap();
+        let csv = toolbox
+            .call("csv.read", json!({"path": "orders.csv"}), false)
+            .unwrap();
+        assert_eq!(csv["rows"][1], json!(["B", "2"]));
+
+        toolbox
+            .call(
+                "document.convert",
+                json!({"input": "orders.csv", "output": "roundtrip.xlsx"}),
+                false,
+            )
+            .unwrap();
+        let xlsx = toolbox
+            .call("xlsx.read", json!({"path": "roundtrip.xlsx"}), false)
+            .unwrap();
+        assert_eq!(xlsx["sheets"][0]["rows"][0][0], "name");
     }
 
     #[test]

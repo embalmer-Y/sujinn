@@ -13,8 +13,10 @@ envelope: {"ok": true, "result": ...} or {"ok": false, "error": {...}}.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -486,6 +488,171 @@ def pdf_render(args: dict, root: Path, approved: bool):
         document.close()
 
 
+def _table_text(rows) -> str:
+    return "\n".join(
+        "\t".join("" if cell is None else str(cell) for cell in row) for row in rows
+    )
+
+
+def _csv_text(header, rows) -> str:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    if header:
+        writer.writerow(header)
+    writer.writerows(rows)
+    return buffer.getvalue()
+
+
+def document_convert(args: dict, root: Path, approved: bool):
+    input_raw = require_str(args, "input")
+    output_raw = require_str(args, "output")
+    source = safe_path(root, input_raw, must_exist=True)
+    require_file(source, input_raw)
+    target = safe_path(root, output_raw)
+    check_overwrite(target, approved, "document.convert")
+    if source.resolve() == target.resolve():
+        fail("invalid_input", "output must differ from input")
+
+    source_format = source.suffix.lower().lstrip(".")
+    target_format = target.suffix.lower().lstrip(".")
+    supported_formats = {"pdf", "docx", "xlsx", "pptx", "csv", "md", "txt"}
+    if source_format not in supported_formats or target_format not in supported_formats:
+        fail(
+            "unsupported",
+            f"unsupported conversion: {source_format} -> {target_format}",
+        )
+    ensure_parent(root, target)
+    if source_format == target_format:
+        shutil.copyfile(source, target)
+        return {
+            "input": input_raw,
+            "output": output_raw,
+            "source_format": source_format,
+            "target_format": target_format,
+            "mode": "copied",
+        }
+
+    pages: list[str] = []
+    paragraphs: list[str] = []
+    tables: list[list[list]] = []
+    sheets: list[dict] = []
+    text = ""
+
+    if source_format == "pdf":
+        data = pdf_read({"path": input_raw}, root, True)
+        pages = [page["text"] for page in data["pages"]]
+        paragraphs = [page for page in pages if page.strip()]
+        text = "\n\n".join(pages)
+    elif source_format == "docx":
+        data = docx_read({"path": input_raw}, root, True)
+        paragraphs = data["paragraphs"]
+        tables = data["tables"]
+        text = "\n".join(paragraphs)
+        if tables:
+            text += "\n\n" + "\n\n".join(_table_text(table) for table in tables)
+    elif source_format == "xlsx":
+        data = xlsx_read({"path": input_raw}, root, True)
+        sheets = data["sheets"]
+        tables = [sheet["rows"] for sheet in sheets]
+        pages = [
+            f"## {sheet['name']}\n{_table_text(sheet['rows'])}"
+            for sheet in sheets
+        ]
+        paragraphs = [f"## {sheet['name']}" for sheet in sheets]
+        text = "\n\n".join(pages)
+    elif source_format == "pptx":
+        data = pptx_read({"path": input_raw}, root, True)
+        slides = []
+        for slide in data["slides"]:
+            slide_text = "\n".join(slide["texts"])
+            pages.append(slide_text)
+            paragraphs.append(slide_text)
+            slides.append(slide)
+        text = "\n\n".join(pages)
+    elif source_format == "csv":
+        data = csv_read({"path": input_raw}, root, True)
+        header = data["header"]
+        rows = data["rows"]
+        table = ([header] if header else []) + rows
+        tables = [table]
+        sheets = [{"name": "Sheet1", "rows": table}]
+        text = _csv_text(header, rows)
+        pages = [text]
+    else:
+        try:
+            text = source.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            fail("unsupported", "text source is not UTF-8")
+        pages = [text]
+        paragraphs = [line for line in text.splitlines() if line.strip()]
+
+    if target_format in ("txt", "md"):
+        target.write_text(text, encoding="utf-8")
+    elif target_format == "pdf":
+        pdf_pages = pages or ([text] if text else [])
+        if not pdf_pages:
+            fail("unsupported", "source has no text for PDF")
+        pdf_write({"path": output_raw, "pages": pdf_pages}, root, True)
+    elif target_format == "docx":
+        doc_paragraphs = paragraphs or ([text] if text else [])
+        if not doc_paragraphs and not tables:
+            fail("unsupported", "source has no content for DOCX")
+        docx_write(
+            {
+                "path": output_raw,
+                "paragraphs": doc_paragraphs,
+                "tables": tables,
+            },
+            root,
+            True,
+        )
+    elif target_format == "xlsx":
+        if not sheets:
+            if tables:
+                sheets = [
+                    {"name": f"Table {index + 1}", "rows": table}
+                    for index, table in enumerate(tables)
+                ]
+            elif text:
+                lines = text.splitlines() or [text]
+                sheets = [{"name": "Sheet1", "rows": [[line] for line in lines]}]
+        if not sheets:
+            fail("unsupported", "source has no content for XLSX")
+        xlsx_write({"path": output_raw, "sheets": sheets}, root, True)
+    elif target_format == "pptx":
+        if pages:
+            slides = [
+                {
+                    "title": f"Page {index + 1}",
+                    "bullets": [line for line in page.splitlines() if line.strip()],
+                }
+                for index, page in enumerate(pages)
+            ]
+        else:
+            items = paragraphs or ([text] if text else [])
+            slides = [
+                {"title": "Converted document", "bullets": items[index : index + 8]}
+                for index in range(0, len(items), 8)
+            ]
+        if not slides:
+            fail("unsupported", "source has no content for PPTX")
+        pptx_write({"path": output_raw, "slides": slides}, root, True)
+    elif target_format == "csv":
+        if not tables:
+            fail("unsupported", "source has no table for CSV")
+        csv_write({"path": output_raw, "rows": tables[0]}, root, True)
+    else:
+        fail("unsupported", f"unsupported target format: {target_format}")
+
+    return {
+        "input": input_raw,
+        "output": output_raw,
+        "source_format": source_format,
+        "target_format": target_format,
+        "mode": "converted",
+    }
+
+
 TOOLS = {
     "csv.read": csv_read,
     "csv.write": csv_write,
@@ -499,6 +666,7 @@ TOOLS = {
     "pdf.write": pdf_write,
     "pdf.merge": pdf_merge,
     "pdf.render": pdf_render,
+    "document.convert": document_convert,
 }
 
 

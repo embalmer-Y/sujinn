@@ -2,7 +2,7 @@
 
 > **v2 方向（2026-12-28）**：Android 手机里的单主 Bot 任务助理；执行和文件留在手机，云端只做账号/订阅/模型网关。新架构见 [docs/design-v2.md](docs/design-v2.md)，任务成本标准见 [docs/eval-standard-v1.md](docs/eval-standard-v1.md)。下面 M0–M6 是 v1（多 Bot 服务器）的历史实现。
 
-**v2 R0 进展（2026-12-28）**：已加入成本事件 schema/价格表、`sujinn-eval`（任务集、四臂、runner、报告；当前只有 smoke 套件）、`sujinn-engine` 模板 registry 和 5 类模板，以及文件类固定工具（list/read/write/copy/move/delete/hash/validate/dedupe + Markdown 读写，含路径、符号链接和大小限制）和 Python 文档工具（CSV/XLSX/DOCX/PPTX 读写、PDF 读取/写入/合并/渲染；PDF 写入使用随包的 Noto Sans SC，支持中文）。Python 依赖见 `runtime/python/requirements-tools.txt`。`document.convert`、OCR、Web 工具、DSH/开发网关和 40+8 真实任务仍未完成。
+**v2 R0 进展（2026-12-28）**：已加入成本事件 schema/价格表、`sujinn-eval`（任务集、四臂、runner、报告；当前只有 smoke 套件）、`sujinn-engine` 模板 registry 和 5 类模板，以及文件类固定工具（list/read/write/copy/move/delete/hash/validate/dedupe + Markdown 读写，含路径、符号链接和大小限制）和 Python 文档工具（CSV/XLSX/DOCX/PPTX 读写、PDF 读取/写入/合并/渲染；PDF 写入使用随包的 Noto Sans SC，支持中文；`document.convert` 做文本/表格级转换，复杂版式和公式会丢失）。Python 依赖见 `runtime/python/requirements-tools.txt`。OCR、Web 工具、DSH/开发网关和 40+8 真实任务仍未完成。
 
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 
