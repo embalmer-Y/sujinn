@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sujinn_core::cost::{TaskOutcomeKind, TokenUsage};
 
 /// 四臂：
@@ -45,7 +46,8 @@ pub enum TaskKind {
     Boundary,
 }
 
-/// 一个真实任务。`acceptance` 是验收说明，验收脚本/夹具在后续接入。
+/// 一个真实任务。`acceptance` 是验收说明；`acceptance_script` + params
+/// 给独立验收器，`fixture_dir` 指向需要复制进任务工作区的夹具目录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalTask {
     pub id: String,
@@ -56,6 +58,12 @@ pub struct EvalTask {
     pub input_files: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub acceptance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub acceptance_params: Value,
     pub budget_micros: u64,
     #[serde(default)]
     pub kind: TaskKind,
@@ -138,6 +146,20 @@ impl EvalSuite {
             }
             if task.budget_micros == 0 {
                 bail!("task {} has a zero budget", task.id);
+            }
+            if task
+                .fixture_dir
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                bail!("task {} has an empty fixture_dir", task.id);
+            }
+            if task
+                .acceptance_script
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                bail!("task {} has an empty acceptance_script", task.id);
             }
         }
         Ok(())
@@ -244,6 +266,9 @@ mod tests {
                     prompt: "do A".into(),
                     input_files: vec![],
                     acceptance: "A accepted".into(),
+                    fixture_dir: None,
+                    acceptance_script: None,
+                    acceptance_params: Value::Null,
                     budget_micros: 100,
                     kind: TaskKind::Main,
                 },
@@ -254,6 +279,9 @@ mod tests {
                     prompt: "do B".into(),
                     input_files: vec![],
                     acceptance: "B accepted".into(),
+                    fixture_dir: None,
+                    acceptance_script: None,
+                    acceptance_params: Value::Null,
                     budget_micros: 100,
                     kind: TaskKind::Boundary,
                 },
@@ -295,5 +323,28 @@ mod tests {
         assert_eq!(suite.k, 8);
         assert_eq!(suite.arms, Arm::ALL.to_vec());
         assert_eq!(suite.planned_runs(), 32);
+    }
+
+    #[test]
+    fn r0_main_suite_has_forty_plus_eight_tasks() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/suites/r0-main.json");
+        let suite = EvalSuite::from_path(path).unwrap();
+        assert_eq!(suite.k, 8);
+        assert_eq!(suite.arms, Arm::ALL.to_vec());
+        assert_eq!(suite.main_tasks().count(), 40);
+        assert_eq!(suite.boundary_tasks().count(), 8);
+        assert_eq!(suite.planned_runs(), 1536);
+        let mut families = std::collections::BTreeMap::new();
+        for task in suite.main_tasks() {
+            *families.entry(task.family.clone()).or_insert(0) += 1;
+            assert!(task.fixture_dir.is_some(), "{} lacks fixtures", task.id);
+            assert!(
+                task.acceptance_script.is_some(),
+                "{} lacks acceptance script",
+                task.id
+            );
+        }
+        assert_eq!(families.len(), 5);
+        assert!(families.values().all(|count| *count == 8), "{families:?}");
     }
 }

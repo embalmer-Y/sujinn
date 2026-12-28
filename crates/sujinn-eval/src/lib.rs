@@ -9,7 +9,9 @@ pub mod metrics;
 pub mod model;
 pub mod runner;
 
-pub use dsh_backend::{AcceptanceVerifier, DshEvalBackend, PriceConfig, Verification};
+pub use dsh_backend::{
+    AcceptanceVerifier, DshEvalBackend, PriceConfig, ScriptAcceptance, Verification,
+};
 pub use metrics::{ArmMetrics, EvalReport, evaluate};
 pub use model::{Arm, EvalRun, EvalSuite, EvalTask, TaskKind, planned_runs, read_runs};
 pub use runner::{EvalBackend, EvalRunner, RunOutput, RunRequest};

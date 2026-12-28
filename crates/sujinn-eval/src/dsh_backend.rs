@@ -6,7 +6,9 @@
 //! 再通过 `AcceptanceVerifier`（独立于模型自报）决定 success。
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,94 @@ pub struct PriceConfig {
     pub table: PriceTable,
 }
 
+/// 用 Python 脚本做独立验收。脚本从 stdin 读 JSON：
+/// `{task_id, family, workspace, final_text, params}`，向 stdout 写
+/// `{accepted, success_basis, failure_class?, checks?}`。
+pub struct ScriptAcceptance {
+    script_root: PathBuf,
+    python: PathBuf,
+}
+
+impl ScriptAcceptance {
+    pub fn new(script_root: impl Into<PathBuf>) -> Self {
+        let python = std::env::var_os("SUJINN_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("python3"));
+        Self {
+            script_root: script_root.into(),
+            python,
+        }
+    }
+
+    pub fn with_python(mut self, python: impl Into<PathBuf>) -> Self {
+        self.python = python.into();
+        self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ScriptResult {
+    accepted: bool,
+    success_basis: String,
+    #[serde(default)]
+    failure_class: Option<String>,
+}
+
+#[async_trait]
+impl AcceptanceVerifier for ScriptAcceptance {
+    async fn verify(
+        &self,
+        task: &EvalTask,
+        workspace: &Path,
+        final_text: &str,
+    ) -> Result<Verification> {
+        let script_name = task
+            .acceptance_script
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("task {} has no acceptance_script", task.id))?;
+        let script = self.script_root.join(script_name);
+        if !script.is_file() {
+            bail!("acceptance script not found: {}", script.display());
+        }
+        let input = serde_json::json!({
+            "task_id": task.id,
+            "family": task.family,
+            "workspace": workspace,
+            "final_text": final_text,
+            "params": task.acceptance_params,
+        });
+        let mut child = Command::new(&self.python)
+            .arg(&script)
+            .current_dir(workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("start acceptance script {}", script.display()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(input.to_string().as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed: ScriptResult = serde_json::from_str(stdout.trim()).with_context(|| {
+            format!(
+                "acceptance script {} returned invalid JSON; stderr: {}",
+                script.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        })?;
+        if parsed.success_basis.trim().is_empty() {
+            bail!("acceptance script returned an empty success_basis");
+        }
+        Ok(Verification {
+            accepted: parsed.accepted,
+            success_basis: parsed.success_basis,
+            failure_class: parsed.failure_class,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GatewayUsage {
     prompt_tokens: u64,
@@ -65,6 +155,7 @@ pub struct DshEvalBackend {
     verifier: Arc<dyn AcceptanceVerifier>,
     tools_mcp: Option<PathBuf>,
     python_tools: Option<PathBuf>,
+    fixture_root: Option<PathBuf>,
     timeout: Duration,
     http: reqwest::Client,
 }
@@ -88,6 +179,7 @@ impl DshEvalBackend {
             verifier,
             tools_mcp: None,
             python_tools: None,
+            fixture_root: None,
             timeout: Duration::from_secs(600),
             http,
         }
@@ -118,6 +210,12 @@ impl DshEvalBackend {
     ) -> Self {
         self.tools_mcp = Some(command.into());
         self.python_tools = python_tools;
+        self
+    }
+
+    /// 夹具根目录；task.fixture_dir 下的文件会复制到每次 run 的 workspace。
+    pub fn with_fixture_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.fixture_root = Some(root.into());
         self
     }
 
@@ -174,6 +272,17 @@ impl EvalBackend for DshEvalBackend {
         let workspace = self.work_root.join(Self::workspace_name(&request.run_id));
         std::fs::create_dir_all(&workspace)
             .with_context(|| format!("create eval workspace {}", workspace.display()))?;
+        if let (Some(fixture_dir), Some(fixture_root)) =
+            (&request.task.fixture_dir, &self.fixture_root)
+        {
+            copy_fixture_dir(&fixture_root.join(fixture_dir), &workspace).with_context(|| {
+                format!(
+                    "copy fixtures for task {} from {}",
+                    request.task.id,
+                    fixture_root.join(fixture_dir).display()
+                )
+            })?;
+        }
         let token = format!("eval-{}", Uuid::new_v4().simple());
         let mcp_servers = match &self.tools_mcp {
             Some(command) => {
@@ -289,6 +398,35 @@ fn token_usage_from_gateway(usage: &GatewayUsage) -> TokenUsage {
     let reasoning = usage.reasoning_tokens;
     let output_text = usage.completion_tokens.saturating_sub(reasoning);
     TokenUsage::new(input_uncached, cache_read, 0, output_text, reasoning)
+}
+
+fn copy_fixture_dir(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)
+        .with_context(|| format!("fixture directory not found: {}", source.display()))?;
+    if !metadata.is_dir() {
+        bail!("fixture path is not a directory: {}", source.display());
+    }
+    copy_dir_contents(source, destination)
+}
+
+fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if file_type.is_symlink() {
+            bail!("fixture contains a symlink: {}", from.display());
+        }
+        if file_type.is_dir() {
+            fs::create_dir_all(&to)?;
+            copy_dir_contents(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to)
+                .with_context(|| format!("copy fixture {} -> {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -407,6 +545,9 @@ mod tests {
                 prompt: "Reply with the final answer only. Do not call tools.".into(),
                 input_files: vec![],
                 acceptance: "contains mock answer".into(),
+                fixture_dir: None,
+                acceptance_script: None,
+                acceptance_params: serde_json::Value::Null,
                 budget_micros: 10_000_000,
                 kind: crate::TaskKind::Main,
             },
@@ -503,6 +644,9 @@ mod tests {
                 prompt: "Create hello.txt using the fixed file_write tool.".into(),
                 input_files: vec![],
                 acceptance: "hello.txt exists".into(),
+                fixture_dir: None,
+                acceptance_script: None,
+                acceptance_params: serde_json::Value::Null,
                 budget_micros: 10_000_000,
                 kind: crate::TaskKind::Main,
             },
@@ -517,5 +661,146 @@ mod tests {
             output.failure_class
         );
         gateway.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local dsh, sujinn-tools-mcp and Python document deps; run manually"]
+    async fn dsh_runs_r0_task_end_to_end() {
+        use sujinn_adapters::DshAdapter;
+        use sujinn_gateway::{GatewayConfig, GatewayState, MockToolCall, UsageLedger, router};
+        use tokio::net::TcpListener;
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let suite =
+            crate::EvalSuite::from_path(manifest_dir.join("../../eval/suites/r0-main.json"))
+                .unwrap();
+        let task = suite
+            .tasks
+            .into_iter()
+            .find(|task| task.id == "fc01-merge-pdfs")
+            .expect("fc01 task");
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(dir.path().join("usage.db")).unwrap();
+        let state = GatewayState::new(
+            GatewayConfig {
+                model: "sujinn-dev".into(),
+                mock_reply: "merged".into(),
+                mock_tool_call: Some(MockToolCall {
+                    name: "mcp__sujinn-tools__pdf_merge".into(),
+                    arguments: serde_json::json!({
+                        "inputs": ["alpha.pdf", "beta.pdf", "gamma.pdf"],
+                        "output": "merged.pdf"
+                    }),
+                }),
+                ..GatewayConfig::default()
+            },
+            ledger,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let base_url = format!("http://{address}");
+        let mcp_bin = std::env::var_os("SUJINN_TOOLS_MCP_BIN")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let path = manifest_dir.join("../../target/debug/sujinn-tools-mcp");
+                path.is_file().then_some(path)
+            })
+            .expect("set SUJINN_TOOLS_MCP_BIN or build sujinn-tools-mcp");
+        let python_script = manifest_dir.join("../../runtime/python/doc_tools.py");
+        let adapter = DshAdapter::new(dir.path().join("acp"), Arc::new(sujinn_adapters::AllowAll))
+            .with_provider(DshProviderConfig {
+                provider: "sujinn-gateway".into(),
+                base_url: format!("{base_url}/v1"),
+                model: "sujinn-dev".into(),
+                api_key_env: TASK_TOKEN_ENV.into(),
+                display_name: None,
+            });
+        let backend = DshEvalBackend::new(
+            adapter,
+            dir.path().join("runs"),
+            Arc::new(ScriptAcceptance::new(
+                manifest_dir.join("../../eval/acceptance"),
+            )),
+        )
+        .with_gateway(base_url)
+        .with_fixture_root(manifest_dir.join("../../eval/fixtures"))
+        .with_tool_mcp(mcp_bin, Some(python_script))
+        .with_timeout(Duration::from_secs(60));
+        let output = backend
+            .run(RunRequest {
+                run_id: "fc01-e2e".into(),
+                task,
+                arm: crate::Arm::NoMemory,
+                repeat_index: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            output.outcome,
+            TaskOutcomeKind::Accepted,
+            "failure: {:?}",
+            output.failure_class
+        );
+        gateway.abort();
+    }
+
+    #[test]
+    fn fixture_directory_is_copied_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fixture");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("a.txt"), "a").unwrap();
+        std::fs::write(source.join("nested/b.txt"), "b").unwrap();
+        let destination = dir.path().join("workspace");
+        copy_fixture_dir(&source, &destination).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.join("a.txt")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("nested/b.txt")).unwrap(),
+            "b"
+        );
+    }
+
+    #[tokio::test]
+    async fn script_acceptance_returns_json_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let script_root = dir.path().join("scripts");
+        std::fs::create_dir_all(&script_root).unwrap();
+        std::fs::write(
+            script_root.join("check.py"),
+            r#"import json, sys
+data = json.load(sys.stdin)
+accepted = data["params"]["need"] in data["final_text"]
+print(json.dumps({"accepted": accepted, "success_basis": "test", "failure_class": None if accepted else "missing"}))
+"#,
+        )
+        .unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let task = EvalTask {
+            id: "script-test".into(),
+            family: "eval".into(),
+            title: "script".into(),
+            prompt: "p".into(),
+            input_files: vec![],
+            acceptance: "a".into(),
+            fixture_dir: None,
+            acceptance_script: Some("check.py".into()),
+            acceptance_params: serde_json::json!({"need": "yes"}),
+            budget_micros: 100,
+            kind: crate::TaskKind::Main,
+        };
+        let verifier = ScriptAcceptance::new(&script_root);
+        let ok = verifier.verify(&task, &workspace, "yes").await.unwrap();
+        assert!(ok.accepted);
+        let no = verifier.verify(&task, &workspace, "no").await.unwrap();
+        assert!(!no.accepted);
+        assert_eq!(no.failure_class.as_deref(), Some("missing"));
     }
 }

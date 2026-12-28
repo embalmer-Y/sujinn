@@ -1,0 +1,10 @@
+order_id,customer,amount,note
+1001,Acme,1200,ok
+1002,Beta,800,ok
+1002,Beta,800,ok
+,Gamma,300,missing id
+1003,Acme,400,
+1004,Delta,950,ok
+1005,,200,missing customer
+1006,Alpha,650,ok
+,,,
