@@ -7,6 +7,7 @@
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 
 - 设计文档：[docs/design-v1.md](docs/design-v1.md)
+- 下一阶段计划：[docs/r0-to-r1-plan.md](docs/r0-to-r1-plan.md)
 - 代码复用与来源：[CREDITS.md](CREDITS.md)、[docs/reuse-map.md](docs/reuse-map.md)
 - 上游调研报告：[docs/research/](docs/research/)
 
