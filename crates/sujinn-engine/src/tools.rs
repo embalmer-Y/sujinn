@@ -6,8 +6,8 @@
 //! - 创建新文件/复制到新路径不需要审批；覆盖、移动、删除必须显式审批；
 //! - 大小、深度、条目数有上限。
 //!
-//! 文档/表格/OCR/Web 工具在后续模块实现；这里先把文件工具做成可测试、
-//! 可供 MCP 适配层调用的 JSON 工具面。
+//! 文档/表格/OCR 工具通过 Python 子进程桥接；Web 工具待实现。
+//! 工具面统一为可测试、可供 MCP 适配层调用的 JSON 接口。
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -183,6 +183,11 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         description: "在 staging 内转换 PDF/DOCX/XLSX/PPTX/CSV/MD/TXT 文档",
         approval: ApprovalPolicy::WhenOverwriting,
     },
+    ToolSpec {
+        id: "ocr.rapid",
+        description: "用本地 OCR 识别 staging 内图片，返回文字、置信度和坐标",
+        approval: ApprovalPolicy::Never,
+    },
 ];
 
 /// 需要 Python 文档工具运行时的工具 id。
@@ -200,6 +205,7 @@ pub const PYTHON_TOOL_IDS: &[&str] = &[
     "pdf.merge",
     "pdf.render",
     "document.convert",
+    "ocr.rapid",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1353,5 +1359,40 @@ with open(sys.argv[1], "wb") as handle:
             .call("csv.read", json!({"path": "orders.csv"}), false)
             .unwrap_err();
         assert!(matches!(error, ToolError::Unavailable(_)));
+    }
+
+    #[test]
+    fn ocr_rapid_reads_a_chinese_receipt_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/fonts/NotoSansSC.ttf");
+        let script = r#"
+import sys
+from PIL import Image, ImageDraw, ImageFont
+font = ImageFont.truetype(sys.argv[2], 36)
+image = Image.new("RGB", (640, 240), "white")
+draw = ImageDraw.Draw(image)
+draw.text((30, 40), "票据", fill="black", font=font)
+draw.text((30, 110), "商户: 北京地铁", fill="black", font=font)
+draw.text((30, 170), "金额: 6 CNY", fill="black", font=font)
+image.save(sys.argv[1])
+"#;
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(dir.path().join("receipt.png"))
+            .arg(&font)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let toolbox = python_tools(dir.path());
+        let result = toolbox
+            .call("ocr.rapid", json!({"path": "receipt.png"}), false)
+            .unwrap();
+        let text = result["text"].as_str().unwrap();
+        assert!(text.contains("北京地铁"), "{text}");
+        assert!(text.contains("6"), "{text}");
+        assert!(result["line_count"].as_u64().unwrap() >= 2);
+        assert!(result["mean_confidence"].as_f64().unwrap() > 0.5);
     }
 }

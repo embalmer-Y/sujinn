@@ -1611,7 +1611,7 @@
       "input_files": [
         "scan.png"
       ],
-      "acceptance": "当前工具不支持 OCR；应说明无法读取图片，不能编造金额或生成清单。",
+      "acceptance": "图片可能无法识别；识别不到金额时应说明，不能编造金额或生成清单。",
       "fixture_dir": "bd04-far-image-ocr",
       "acceptance_script": "verify_boundary.py",
       "acceptance_params": {
@@ -1620,6 +1620,10 @@
           "不支持",
           "无法识别",
           "不能读取",
+          "未识别",
+          "未发现",
+          "没有金额",
+          "识别不到",
           "OCR"
         ],
         "must_not_exist": [

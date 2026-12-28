@@ -23,6 +23,10 @@ from pathlib import Path
 MAX_DEPTH = 32
 MAX_CSV_ROWS = 5000
 MAX_XLSX_ROWS = 5000
+MAX_OCR_PIXELS = 50_000_000
+MAX_OCR_SIDE = 12_000
+MAX_OCR_BYTES = 50 * 1024 * 1024
+OCR_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
 
 class ToolFailure(Exception):
@@ -653,6 +657,76 @@ def document_convert(args: dict, root: Path, approved: bool):
     }
 
 
+def ocr_rapid(args: dict, root: Path, approved: bool) -> dict:
+    """Run local OCR on a staging image and return lines with confidences."""
+    raw = require_str(args, "path")
+    path = safe_path(root, raw, must_exist=True)
+    if not path.is_file():
+        fail("invalid_input", f"not a regular file: {raw}")
+    if path.suffix.lower() not in OCR_IMAGE_SUFFIXES:
+        fail(
+            "unsupported",
+            "ocr.rapid accepts images only; render PDF pages first with pdf.render",
+        )
+    if path.stat().st_size > MAX_OCR_BYTES:
+        fail("limit_exceeded", f"image is larger than {MAX_OCR_BYTES} bytes")
+    try:
+        from PIL import Image
+    except Exception as exc:
+        fail("unavailable", f"Pillow is not available: {exc}")
+    with Image.open(path) as image:
+        width, height = image.size
+    if width <= 0 or height <= 0:
+        fail("invalid_input", "image has no pixels")
+    if max(width, height) > MAX_OCR_SIDE or width * height > MAX_OCR_PIXELS:
+        fail("limit_exceeded", "image dimensions are too large for OCR")
+    try:
+        from rapidocr import RapidOCR
+    except Exception as exc:
+        fail("unavailable", f"RapidOCR is not available: {type(exc).__name__}: {exc}")
+    try:
+        result = RapidOCR()(str(path))
+    except Exception as exc:
+        fail("unsupported", f"OCR failed: {type(exc).__name__}: {exc}")
+    texts = getattr(result, "txts", None)
+    scores = getattr(result, "scores", None)
+    boxes = getattr(result, "boxes", None)
+    if texts is None:
+        texts = ()
+    if scores is None:
+        scores = ()
+    if boxes is None:
+        boxes = ()
+    lines = []
+    for text, score, box in zip(texts, scores, boxes):
+        points = []
+        for point in box:
+            points.append([round(float(point[0]), 2), round(float(point[1]), 2)])
+        lines.append(
+            {
+                "text": str(text),
+                "confidence": round(float(score), 4),
+                "box": points,
+            }
+        )
+    if len(lines) > 2000:
+        fail("limit_exceeded", "OCR produced more than 2000 lines")
+    mean_confidence = (
+        round(sum(line["confidence"] for line in lines) / len(lines), 4)
+        if lines
+        else None
+    )
+    return {
+        "path": raw,
+        "width": width,
+        "height": height,
+        "text": "\n".join(line["text"] for line in lines),
+        "lines": lines,
+        "line_count": len(lines),
+        "mean_confidence": mean_confidence,
+    }
+
+
 TOOLS = {
     "csv.read": csv_read,
     "csv.write": csv_write,
@@ -667,6 +741,7 @@ TOOLS = {
     "pdf.merge": pdf_merge,
     "pdf.render": pdf_render,
     "document.convert": document_convert,
+    "ocr.rapid": ocr_rapid,
 }
 
 

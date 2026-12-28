@@ -508,6 +508,18 @@ impl FixedTools {
     ) -> Result<Json<Value>, ErrorData> {
         self.call_toolbox("document.convert", args).await
     }
+
+    #[tool(
+        name = "ocr_rapid",
+        description = "用本地 OCR 识别图片文字。参数：{\"path\":\"receipt.png\"}。返回 text、lines、置信度；不确定的值应标注。",
+        input_schema = path_schema()
+    )]
+    async fn ocr_rapid(
+        &self,
+        Parameters(args): Parameters<Value>,
+    ) -> Result<Json<Value>, ErrorData> {
+        self.call_toolbox("ocr.rapid", args).await
+    }
 }
 
 #[tool_handler]
@@ -577,6 +589,7 @@ mod tests {
             "pdf_merge",
             "pdf_render",
             "document_convert",
+            "ocr_rapid",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),
