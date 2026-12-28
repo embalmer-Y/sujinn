@@ -27,6 +27,11 @@ pub struct RunOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub success_basis: Option<String>,
     pub cost_micros: u64,
+    /// 固定基础价场景成本；价格表没有基础价行时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cost_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cost_components: Option<CostComponents>,
     #[serde(default)]
     pub tokens: TokenUsage,
     #[serde(default)]
@@ -117,6 +122,8 @@ impl<B: EvalBackend> EvalRunner<B> {
             success_basis: output.success_basis,
             cost_micros: output.cost_micros,
             budget_micros,
+            base_cost_micros: output.base_cost_micros,
+            base_cost_components: output.base_cost_components,
             tokens: output.tokens,
             cost_components: output.cost_components,
             wall_ms: output.wall_ms,
@@ -152,6 +159,8 @@ mod tests {
                 },
                 success_basis: accepted.then(|| "test".into()),
                 cost_micros: 100,
+                base_cost_micros: None,
+                base_cost_components: None,
                 tokens: TokenUsage::new(10, 0, 0, 1, 0),
                 cost_components: CostComponents::default(),
                 wall_ms: 5,

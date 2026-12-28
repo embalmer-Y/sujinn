@@ -2,7 +2,8 @@
 //!
 //! 模型调用由 DSH（ACP）完成，模型路由必须由调用方通过
 //! `DshAdapter::with_provider` 指向开发网关。每次 run 使用唯一的
-//! `SUJINN_TASK_TOKEN`，执行后从网关 `/v1/usage` 读取该 token 的汇总用量，
+//! `SUJINN_TASK_TOKEN`，执行后从网关 `/v1/usage` 读取汇总用量，并用
+//! `/v1/usage/calls` 的逐调用时间戳按调用计费（旧网关回退到汇总用量），
 //! 再通过 `AcceptanceVerifier`（独立于模型自报）决定 success。
 
 use std::collections::BTreeMap;
@@ -147,6 +148,19 @@ struct GatewayUsage {
     reasoning_tokens: u64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct GatewayUsageCall {
+    ts_ms: i64,
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    cache_read_tokens: u64,
+    #[serde(default)]
+    reasoning_tokens: u64,
+}
+
 pub struct DshEvalBackend {
     adapter: Arc<dyn AgentAdapter>,
     work_root: PathBuf,
@@ -281,6 +295,34 @@ impl DshEvalBackend {
             .context("parse gateway usage response")
     }
 
+    /// 新网关提供的逐调用用量；旧网关卡返回 404/405 时回退到汇总用量。
+    async fn fetch_usage_calls(&self, token: &str) -> Result<Option<Vec<GatewayUsageCall>>> {
+        let Some(root) = &self.gateway_root_url else {
+            return Ok(None);
+        };
+        let url = format!("{}/v1/usage/calls", root.trim_end_matches('/'));
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .with_context(|| format!("query gateway usage calls at {url}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            bail!("gateway usage calls query failed: {}", response.status());
+        }
+        response
+            .json::<Vec<GatewayUsageCall>>()
+            .await
+            .map(Some)
+            .context("parse gateway usage calls response")
+    }
+
     fn workspace_name(run_id: &str) -> String {
         let safe: String = run_id
             .chars()
@@ -394,6 +436,14 @@ impl EvalBackend for DshEvalBackend {
         let mut tokens = TokenUsage::default();
         let mut cost_micros = 0u64;
         let mut cost_components = CostComponents::default();
+        let base_enabled = self.price.as_ref().is_some_and(|price| {
+            price
+                .table
+                .price_for_base(&price.provider, &price.model)
+                .is_ok()
+        });
+        let mut base_cost_micros = base_enabled.then_some(0u64);
+        let mut base_cost_components = base_enabled.then(CostComponents::default);
         let mut accepted = false;
         let mut success_basis = None;
         let mut failure_class = None;
@@ -441,19 +491,26 @@ impl EvalBackend for DshEvalBackend {
             drain.abort();
 
             let gateway_usage = self.fetch_usage(&token).await?;
+            let gateway_calls = self.fetch_usage_calls(&token).await?;
             let attempt_tokens = token_usage_from_gateway(&gateway_usage);
-            let attempt_cost = match &self.price {
-                Some(price) => {
-                    let cost = price
-                        .table
-                        .cost(&price.provider, &price.model, attempt_tokens)?;
-                    accumulate_cost_components(&mut cost_components, &cost.components);
-                    cost.amount_micros
-                }
-                None => 0,
-            };
+            let attempt_pricing = price_attempt(
+                self.price.as_ref(),
+                &gateway_usage,
+                gateway_calls.as_deref(),
+                base_enabled,
+            )?;
             accumulate_tokens(&mut tokens, &attempt_tokens);
-            cost_micros = cost_micros.saturating_add(attempt_cost);
+            cost_micros = cost_micros.saturating_add(attempt_pricing.actual_micros);
+            accumulate_cost_components(&mut cost_components, &attempt_pricing.actual_components);
+            if let (Some(total), Some(components), Some(base), Some(base_components)) = (
+                base_cost_micros.as_mut(),
+                base_cost_components.as_mut(),
+                attempt_pricing.base_micros,
+                attempt_pricing.base_components,
+            ) {
+                *total = total.saturating_add(base);
+                accumulate_cost_components(components, &base_components);
+            }
 
             let (attempt_accepted, attempt_basis, attempt_failure) =
                 if let Some(error) = execution_error {
@@ -502,6 +559,8 @@ impl EvalBackend for DshEvalBackend {
             },
             success_basis,
             cost_micros,
+            base_cost_micros,
+            base_cost_components,
             tokens,
             cost_components,
             wall_ms: started.elapsed().as_millis() as u64,
@@ -543,11 +602,100 @@ fn accumulate_cost_components(total: &mut CostComponents, components: &CostCompo
 }
 
 fn token_usage_from_gateway(usage: &GatewayUsage) -> TokenUsage {
-    let cache_read = usage.cache_read_tokens;
-    let input_uncached = usage.prompt_tokens.saturating_sub(cache_read);
-    let reasoning = usage.reasoning_tokens;
-    let output_text = usage.completion_tokens.saturating_sub(reasoning);
-    TokenUsage::new(input_uncached, cache_read, 0, output_text, reasoning)
+    token_usage_from_buckets(
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.cache_read_tokens,
+        usage.reasoning_tokens,
+    )
+}
+
+fn token_usage_from_gateway_call(call: &GatewayUsageCall) -> TokenUsage {
+    token_usage_from_buckets(
+        call.prompt_tokens,
+        call.completion_tokens,
+        call.cache_read_tokens,
+        call.reasoning_tokens,
+    )
+}
+
+fn token_usage_from_buckets(
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cache_read_tokens: u64,
+    reasoning_tokens: u64,
+) -> TokenUsage {
+    let cache_read = cache_read_tokens;
+    let input_uncached = prompt_tokens.saturating_sub(cache_read);
+    let output_text = completion_tokens.saturating_sub(reasoning_tokens);
+    TokenUsage::new(input_uncached, cache_read, 0, output_text, reasoning_tokens)
+}
+
+struct AttemptPricing {
+    actual_micros: u64,
+    actual_components: CostComponents,
+    base_micros: Option<u64>,
+    base_components: Option<CostComponents>,
+}
+
+fn price_attempt(
+    price: Option<&PriceConfig>,
+    usage: &GatewayUsage,
+    calls: Option<&[GatewayUsageCall]>,
+    base_enabled: bool,
+) -> Result<AttemptPricing> {
+    let Some(price) = price else {
+        return Ok(AttemptPricing {
+            actual_micros: 0,
+            actual_components: CostComponents::default(),
+            base_micros: None,
+            base_components: None,
+        });
+    };
+    let aggregate = token_usage_from_gateway(usage);
+    let mut actual_micros = 0u64;
+    let mut actual_components = CostComponents::default();
+    let mut base_micros = 0u64;
+    let mut base_components = CostComponents::default();
+
+    if let Some(calls) = calls.filter(|calls| !calls.is_empty()) {
+        for call in calls {
+            let tokens = token_usage_from_gateway_call(call);
+            let actual = price.table.cost_at_unix_millis(
+                &price.provider,
+                &price.model,
+                tokens,
+                call.ts_ms,
+            )?;
+            actual_micros = actual_micros.saturating_add(actual.amount_micros);
+            accumulate_cost_components(&mut actual_components, &actual.components);
+            if base_enabled {
+                let base = price
+                    .table
+                    .cost_base(&price.provider, &price.model, tokens)?;
+                base_micros = base_micros.saturating_add(base.amount_micros);
+                accumulate_cost_components(&mut base_components, &base.components);
+            }
+        }
+    } else {
+        let actual = price.table.cost(&price.provider, &price.model, aggregate)?;
+        actual_micros = actual.amount_micros;
+        actual_components = actual.components;
+        if base_enabled {
+            let base = price
+                .table
+                .cost_base(&price.provider, &price.model, aggregate)?;
+            base_micros = base.amount_micros;
+            base_components = base.components;
+        }
+    }
+
+    Ok(AttemptPricing {
+        actual_micros,
+        actual_components,
+        base_micros: base_enabled.then_some(base_micros),
+        base_components: base_enabled.then_some(base_components),
+    })
 }
 
 fn copy_fixture_dir(source: &Path, destination: &Path) -> Result<()> {
@@ -586,7 +734,7 @@ mod tests {
     use std::sync::Mutex;
 
     use sujinn_adapters::DshProviderConfig;
-    use sujinn_core::cost::ModelPrice;
+    use sujinn_core::cost::{ModelPrice, PriceSchedule, PriceWindow};
     use sujinn_proto::methods::BackendStatus;
     use tokio::sync::{mpsc, oneshot};
 
@@ -626,6 +774,47 @@ mod tests {
                 service_tier: None,
                 notes: None,
             }],
+        }
+    }
+
+    fn scheduled_price_table() -> PriceTable {
+        let model = |time_of_day: Option<&str>, input| ModelPrice {
+            provider: "sujinn-gateway".into(),
+            model: "sujinn-dev".into(),
+            model_version: None,
+            input_uncached_micros_per_million_tokens: input,
+            cache_read_micros_per_million_tokens: 0,
+            cache_write_micros_per_million_tokens: 0,
+            output_micros_per_million_tokens: 2_000_000,
+            reasoning_micros_per_million_tokens: 2_000_000,
+            time_of_day: time_of_day.map(str::to_string),
+            service_tier: None,
+            notes: None,
+        };
+        PriceTable {
+            id: "scheduled-test".into(),
+            currency: "CNY".into(),
+            effective_from: "2026-12-28".into(),
+            schedule: Some(PriceSchedule {
+                utc_offset_minutes: 480,
+                weekdays: vec![1, 2, 3, 4, 5],
+                peak_windows: vec![
+                    PriceWindow {
+                        start: "09:00".into(),
+                        end: "12:00".into(),
+                    },
+                    PriceWindow {
+                        start: "14:00".into(),
+                        end: "18:00".into(),
+                    },
+                ],
+                holidays: vec![],
+            }),
+            models: vec![
+                model(Some("peak"), 2_000_000),
+                model(Some("off_peak"), 1_000_000),
+                model(None, 1_000_000),
+            ],
         }
     }
 
@@ -887,6 +1076,72 @@ mod tests {
         assert_eq!(output.cost_components.input_uncached, 2_000);
         assert_eq!(output.cost_components.output, 400);
         assert!(output.budget_exhausted);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prices_each_gateway_call_at_its_own_timestamp() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/usage",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "prompt_tokens": 1_000_000,
+                        "completion_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "reasoning_tokens": 0
+                    }))
+                }),
+            )
+            .route(
+                "/v1/usage/calls",
+                get(|| async {
+                    axum::Json(serde_json::json!([
+                        {
+                            "ts_ms": 1_797_818_400_000_i64,
+                            "prompt_tokens": 500_000,
+                            "completion_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "reasoning_tokens": 0
+                        },
+                        {
+                            "ts_ms": 1_797_827_400_000_i64,
+                            "prompt_tokens": 500_000,
+                            "completion_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "reasoning_tokens": 0
+                        }
+                    ]))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (_dir, _adapter, backend) = scripted_backend(vec![FakeOutcome::Final("ok")]);
+        let backend = backend
+            .with_gateway(format!("http://{address}"))
+            .with_price(PriceConfig {
+                provider: "sujinn-gateway".into(),
+                model: "sujinn-dev".into(),
+                table: scheduled_price_table(),
+            });
+        let output = backend.run(scripted_request(Arm::NoMemory)).await.unwrap();
+        assert_eq!(output.cost_micros, 1_500_000);
+        assert_eq!(output.cost_components.input_uncached, 1_500_000);
+        assert_eq!(output.base_cost_micros, Some(1_000_000));
+        assert_eq!(
+            output
+                .base_cost_components
+                .as_ref()
+                .map(|components| components.input_uncached),
+            Some(1_000_000)
+        );
         server.abort();
     }
 

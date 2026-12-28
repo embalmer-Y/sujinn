@@ -8,8 +8,11 @@ failure, so the evaluator can record a clean failure class.
 from __future__ import annotations
 
 import csv
+import re
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from pathlib import PurePosixPath
 
 
 def request() -> tuple[dict, Path]:
@@ -59,6 +62,51 @@ def norm_cell(value) -> str:
     return str(value).strip()
 
 
+def normalize_number(value) -> str:
+    """Accept common currency/format variants but compare as a decimal string."""
+    text = norm_cell(value)
+    if not text:
+        return ""
+    cleaned = text.replace(",", "").replace("，", "")
+    cleaned = re.sub(r"(?i)\b(?:cny|rmb)\b", "", cleaned)
+    cleaned = cleaned.replace("¥", "").replace("￥", "").replace("元", "").strip()
+    try:
+        number = Decimal(cleaned)
+    except InvalidOperation:
+        return text
+    if not number.is_finite():
+        return text
+    return format(number.normalize(), "f")
+
+
+def normalize_basename(value) -> str:
+    text = norm_cell(value)
+    if not text:
+        return ""
+    return PurePosixPath(text.replace("\\", "/")).name or text
+
+
+def normalize_date(value) -> str:
+    text = norm_cell(value)
+    if not text:
+        return ""
+    from datetime import datetime
+
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return text
+
+
+NORMALIZERS = {
+    "number": normalize_number,
+    "basename": normalize_basename,
+    "date": normalize_date,
+}
+
+
 def normalized_row(row, width: int | None = None) -> list[str]:
     cells = [norm_cell(value) for value in row]
     if width is not None:
@@ -106,11 +154,32 @@ def table_checks(
     expected_header: list[str],
     expected_rows: list[list[str]],
     order_sensitive: bool = False,
+    normalizers: dict[str, str] | None = None,
 ) -> list[dict]:
+    normalizers = normalizers or {}
+    for column, name in normalizers.items():
+        if column not in expected_header:
+            raise RuntimeError(f"unknown normalized column {column!r} in {prefix}")
+        if name not in NORMALIZERS:
+            raise RuntimeError(f"unknown normalizer {name!r} for column {column!r}")
+
+    def normalize_columns(row: list[str]) -> list[str]:
+        result = list(row)
+        for index, column in enumerate(expected_header):
+            name = normalizers.get(column)
+            if name and index < len(result):
+                result[index] = NORMALIZERS[name](result[index])
+        return result
+
     actual_header = [norm_cell(cell) for cell in header]
     checks = [check(f"{prefix}.header", actual_header == expected_header, f"actual={actual_header} expected={expected_header}")]
-    actual = [normalized_row(row, len(expected_header)) for row in rows]
-    expected = [normalized_row(row, len(expected_header)) for row in expected_rows]
+    actual = [
+        normalize_columns(normalized_row(row, len(expected_header))) for row in rows
+    ]
+    expected = [
+        normalize_columns(normalized_row(row, len(expected_header)))
+        for row in expected_rows
+    ]
     if not order_sensitive:
         actual = sorted(actual)
         expected = sorted(expected)

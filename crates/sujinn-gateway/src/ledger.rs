@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params};
@@ -12,6 +11,17 @@ use crate::UsageCounts;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub calls: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageCall {
+    pub ts_ms: i64,
+    pub model: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
@@ -64,6 +74,7 @@ impl UsageLedger {
         model: &str,
         usage: &UsageCounts,
         raw_usage: Option<&Value>,
+        ts_ms: i64,
     ) -> Result<()> {
         let conn = self
             .conn
@@ -75,7 +86,7 @@ impl UsageLedger {
                 cache_read_tokens, reasoning_tokens, raw_usage
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                now_ms(),
+                ts_ms,
                 token_hash,
                 model,
                 to_sql_u64(usage.prompt_tokens),
@@ -89,6 +100,32 @@ impl UsageLedger {
             ],
         )?;
         Ok(())
+    }
+
+    /// 按写入顺序返回某 token 的逐次模型调用用量与时间戳。
+    pub fn calls(&self, token_hash: &str) -> Result<Vec<UsageCall>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("usage ledger lock poisoned"))?;
+        let mut statement = conn.prepare(
+            "SELECT ts, model, prompt_tokens, completion_tokens, total_tokens,
+                    cache_read_tokens, reasoning_tokens
+             FROM gateway_usage WHERE token_hash = ?1 ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map(params![token_hash], |row| {
+            Ok(UsageCall {
+                ts_ms: row.get(0)?,
+                model: row.get(1)?,
+                prompt_tokens: from_sql_u64(row.get(2)?),
+                completion_tokens: from_sql_u64(row.get(3)?),
+                total_tokens: from_sql_u64(row.get(4)?),
+                cache_read_tokens: from_sql_u64(row.get(5)?),
+                reasoning_tokens: from_sql_u64(row.get(6)?),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     pub fn totals(&self, token_hash: &str) -> Result<UsageTotals> {
@@ -133,11 +170,4 @@ fn to_sql_u64(value: u64) -> i64 {
 
 fn from_sql_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }

@@ -202,7 +202,7 @@ impl PriceSchedule {
 }
 
 impl PriceTable {
-    /// 按 provider/model 查价格；当前 R0 只取第一条匹配。
+    /// 按 provider/model 查第一条匹配；用于存在性校验或没有 schedule 的旧表。
     pub fn price_for(&self, provider: &str, model: &str) -> Result<&ModelPrice> {
         self.models
             .iter()
@@ -210,6 +210,22 @@ impl PriceTable {
             .ok_or_else(|| {
                 CoreError::NotFound(format!(
                     "no price for {provider}/{model} in price table {}",
+                    self.id
+                ))
+            })
+    }
+
+    /// 固定基础价：忽略 time-of-day schedule，取 `time_of_day` 为空的行。
+    /// 同一张价格表可以同时定义峰谷行（实际时段场景）和基础价行（固定价场景）。
+    pub fn price_for_base(&self, provider: &str, model: &str) -> Result<&ModelPrice> {
+        self.models
+            .iter()
+            .find(|price| {
+                price.provider == provider && price.model == model && price.time_of_day.is_none()
+            })
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "no base/time_of_day=null price for {provider}/{model} in price table {}",
                     self.id
                 ))
             })
@@ -264,6 +280,30 @@ impl PriceTable {
     ) -> Result<UsageCost> {
         usage.validate()?;
         let price = self.price_for_at(provider, model, at)?;
+        self.cost_with_price(price, usage)
+    }
+
+    /// 按 Unix 毫秒时间戳选择价格行，供网关调用时间线计费。
+    pub fn cost_at_unix_millis(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: TokenUsage,
+        ts_ms: i64,
+    ) -> Result<UsageCost> {
+        let at = DateTime::from_timestamp_millis(ts_ms)
+            .ok_or_else(|| CoreError::Invalid(format!("invalid unix timestamp ms: {ts_ms}")))?;
+        self.cost_at(provider, model, usage, at)
+    }
+
+    /// 固定基础价场景：不随调用时间变化。
+    pub fn cost_base(&self, provider: &str, model: &str, usage: TokenUsage) -> Result<UsageCost> {
+        usage.validate()?;
+        let price = self.price_for_base(provider, model)?;
+        self.cost_with_price(price, usage)
+    }
+
+    fn cost_with_price(&self, price: &ModelPrice, usage: TokenUsage) -> Result<UsageCost> {
         let components = CostComponents {
             input_uncached: charge(
                 usage.input_uncached,
@@ -716,6 +756,53 @@ mod tests {
                 .unwrap()
                 .amount_micros,
             1_000_000
+        );
+    }
+
+    #[test]
+    fn base_price_ignores_the_time_schedule() {
+        let mut table = scheduled_price_table();
+        table.models.push(ModelPrice {
+            provider: "test".into(),
+            model: "sched-model".into(),
+            model_version: Some("v1".into()),
+            input_uncached_micros_per_million_tokens: 500_000,
+            cache_read_micros_per_million_tokens: 0,
+            cache_write_micros_per_million_tokens: 0,
+            output_micros_per_million_tokens: 500_000,
+            reasoning_micros_per_million_tokens: 500_000,
+            time_of_day: None,
+            service_tier: None,
+            notes: Some("fixed base row".into()),
+        });
+        let usage = TokenUsage::new(1_000_000, 0, 0, 0, 0);
+        let peak = Utc.with_ymd_and_hms(2026, 12, 21, 2, 0, 0).unwrap();
+        assert_eq!(
+            table
+                .cost_at("test", "sched-model", usage, peak)
+                .unwrap()
+                .amount_micros,
+            2_000_000
+        );
+        assert_eq!(
+            table
+                .cost_base("test", "sched-model", usage)
+                .unwrap()
+                .amount_micros,
+            500_000
+        );
+    }
+
+    #[test]
+    fn cost_at_unix_millis_uses_the_call_time() {
+        let table = scheduled_price_table();
+        let peak = Utc.with_ymd_and_hms(2026, 12, 21, 2, 0, 0).unwrap();
+        let usage = TokenUsage::new(1_000_000, 0, 0, 0, 0);
+        assert_eq!(
+            table
+                .cost_at_unix_millis("test", "sched-model", usage, peak.timestamp_millis())
+                .unwrap(),
+            table.cost_at("test", "sched-model", usage, peak).unwrap()
         );
     }
 

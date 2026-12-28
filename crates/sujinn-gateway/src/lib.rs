@@ -3,7 +3,8 @@
 //! R0 先提供 OpenAI Chat Completions 兼容入口：
 //! - 无 upstream 时为确定性 mock，用于手机/DSH 离线联调；
 //! - 有 upstream 时透传 Chat Completions（含 SSE）；
-//! - 按 `Authorization: Bearer <token>` 归集用量，token 只存 SHA-256。
+//! - 按 `Authorization: Bearer <token>` 归集用量，token 只存 SHA-256；
+//!   `/v1/usage` 给汇总，`/v1/usage/calls` 给逐次调用（含请求开始时间）。
 //!
 //! 这是开发网关，不是生产云控制面：不签发/校验任务令牌、不做价格计费。
 
@@ -27,12 +28,19 @@ use uuid::Uuid;
 
 pub mod ledger;
 
-pub use ledger::{UsageLedger, UsageTotals};
+pub use ledger::{UsageCall, UsageLedger, UsageTotals};
 
 fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }
 
@@ -201,6 +209,7 @@ pub fn router(state: GatewayState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/usage", get(usage))
+        .route("/v1/usage/calls", get(usage_calls))
         .with_state(state)
 }
 
@@ -230,6 +239,16 @@ async fn usage(State(state): State<GatewayState>, headers: HeaderMap) -> Respons
     }
 }
 
+async fn usage_calls(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return error_response(StatusCode::UNAUTHORIZED, "missing Bearer token");
+    };
+    match state.ledger.calls(&hash_token(token)) {
+        Ok(calls) => Json(calls).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
 async fn chat_completions(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -250,15 +269,18 @@ async fn chat_completions(
 }
 
 fn mock_chat(state: &GatewayState, token: &str, model: &str, body: &Value) -> Response {
+    let started_at_ms = now_ms();
     let reply = &state.config.mock_reply;
     let prompt_tokens = approx_tokens(&body.to_string());
     let completion_tokens = approx_tokens(reply);
     let usage = UsageCounts::mock(prompt_tokens, completion_tokens);
-    if let Err(error) =
-        state
-            .ledger
-            .record(&hash_token(token), model, &usage, Some(&usage.to_json()))
-    {
+    if let Err(error) = state.ledger.record(
+        &hash_token(token),
+        model,
+        &usage,
+        Some(&usage.to_json()),
+        started_at_ms,
+    ) {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("failed to record usage: {error}"),
@@ -425,6 +447,7 @@ async fn proxy_chat(
     body: &mut Value,
     base_url: &str,
 ) -> Response {
+    let started_at_ms = now_ms();
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     if stream && let Some(object) = body.as_object_mut() {
         let options = object.entry("stream_options").or_insert_with(|| json!({}));
@@ -465,9 +488,13 @@ async fn proxy_chat(
             }
         };
         if let Some(usage) = extract_usage_from_response(&value)
-            && let Err(error) = state
-                .ledger
-                .record(&token_hash, model, &usage, value.get("usage"))
+            && let Err(error) = state.ledger.record(
+                &token_hash,
+                model,
+                &usage,
+                value.get("usage"),
+                started_at_ms,
+            )
         {
             tracing::error!("failed to record upstream usage: {error}");
         }
@@ -496,7 +523,13 @@ async fn proxy_chat(
             }
         }
         if let Some(usage) = extract_usage_from_sse(&buffer)
-            && let Err(error) = ledger.record(&token_hash_for_task, &model_for_task, &usage, None)
+            && let Err(error) = ledger.record(
+                &token_hash_for_task,
+                &model_for_task,
+                &usage,
+                None,
+                started_at_ms,
+            )
         {
             tracing::error!("failed to record streaming usage: {error}");
         }
@@ -675,6 +708,20 @@ mod tests {
             .unwrap();
         let usage: UsageTotals = response.json().await.unwrap();
         assert_eq!(usage.calls, 2);
+
+        let response = client
+            .get(format!("http://{address}/v1/usage/calls"))
+            .bearer_auth("run-1")
+            .send()
+            .await
+            .unwrap();
+        let calls: Vec<UsageCall> = response.json().await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.ts_ms > 0));
+        assert_eq!(
+            calls.iter().map(|call| call.total_tokens).sum::<u64>(),
+            usage.total_tokens
+        );
         server.abort();
     }
 

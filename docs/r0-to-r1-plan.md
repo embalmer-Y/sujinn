@@ -1,7 +1,16 @@
 # R0 → R1 下一步执行计划
 
-> 日期：2026-12-28（Asia/Shanghai）。状态：**提案，待确认后执行**。
+> 日期：2026-12-28（Asia/Shanghai）。状态：**执行中**（先做不阻塞决策的 P0/引擎级部分）。
 > R0 正式评测报告：`eval/reports/r0-2026-12-28-deepseek-v4.1-flash-1214/README.md`。
+
+**实施记录（2026-12-28，用户已说“开始”，先做不阻塞决策的 P0/引擎级部分）**：
+已实现逐网关调用按时间计费的 `cost_micros`、固定基础价 `base_cost_*` 和嵌套
+`base_pricing` 报告、`retry_run_rate`、可选表列归一化，并完成
+`eval/task-audit-2026-12-28.md`。R1 预检：本机缺 JDK/Gradle/ADB/Android
+SDK/NDK/tawcroot；DSH 原生工具裁剪单测在全 workspace 测试中通过，逐调用
+usage 已落到网关/eval，但尚未抽成独立 R1 engine 组件。尚未完成：base/actual
+独立预算、新 holdout、Android 工具链/许可证决定、R1 手机 App 代码。以下计划
+仍是待办主线。
 
 ## 0. 当前判断
 

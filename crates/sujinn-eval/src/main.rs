@@ -202,6 +202,9 @@ async fn run(args: RunArgs) -> Result<()> {
         serde_json::from_str(&price_text).context("parse price table JSON")?;
     // Fail before spending model budget if the price table lacks this route.
     price_table.price_for(&args.provider, &args.model)?;
+    let base_pricing_available = price_table
+        .price_for_base(&args.provider, &args.model)
+        .is_ok();
 
     let experience = match &args.experience {
         Some(path) => Some((path.clone(), ExperienceBank::from_path(path)?)),
@@ -323,6 +326,7 @@ async fn run(args: RunArgs) -> Result<()> {
             "effective_from": price_table.effective_from,
         },
         "price_file": args.price_file,
+        "base_pricing": base_pricing_available,
         "fixture_root": fixture_root,
         "acceptance_root": acceptance_root,
         "tools_mcp": tools_mcp,
@@ -368,6 +372,8 @@ async fn run(args: RunArgs) -> Result<()> {
                     success_basis: None,
                     cost_micros: 0,
                     budget_micros,
+                    base_cost_micros: None,
+                    base_cost_components: None,
                     tokens: Default::default(),
                     cost_components: CostComponents::default(),
                     wall_ms: 0,
@@ -420,6 +426,7 @@ async fn run(args: RunArgs) -> Result<()> {
             "effective_from": price_table.effective_from,
         },
         "price_file": args.price_file,
+        "base_pricing": base_pricing_available,
         "fixture_root": fixture_root,
         "acceptance_root": acceptance_root,
         "tools_mcp": tools_mcp,
@@ -453,6 +460,18 @@ async fn run(args: RunArgs) -> Result<()> {
             arm.cps_at_budget_micros,
             arm.total_cost_micros
         );
+    }
+    if let Some(base) = &report.base_pricing {
+        for arm in &base.all_arms {
+            println!(
+                "{} (base): runs={} success@B={:.3} CPS@B={:?} cost_micros={}",
+                arm.arm.label(),
+                arm.runs,
+                arm.success_at_budget,
+                arm.cps_at_budget_micros,
+                arm.total_cost_micros
+            );
+        }
     }
     Ok(())
 }

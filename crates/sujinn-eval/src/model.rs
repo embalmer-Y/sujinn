@@ -194,6 +194,11 @@ pub struct EvalRun {
     pub success_basis: Option<String>,
     pub cost_micros: u64,
     pub budget_micros: u64,
+    /// 固定基础价场景下的模型成本（不带时段）；旧 run 没有该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cost_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cost_components: Option<CostComponents>,
     #[serde(default)]
     pub tokens: TokenUsage,
     /// 模型成本分项（micros）；工具/记忆/评测等由其他 scope 另行归集。

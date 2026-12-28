@@ -43,6 +43,7 @@ def verify(data: dict, workspace: Path) -> list[dict]:
                     spec["header"],
                     spec.get("rows", []),
                     spec.get("order_sensitive", False),
+                    spec.get("normalizers"),
                 )
             )
         return checks
@@ -73,6 +74,7 @@ def verify(data: dict, workspace: Path) -> list[dict]:
             params["header"],
             params.get("rows", []),
             params.get("order_sensitive", False),
+            params.get("normalizers"),
         )
     )
     return checks

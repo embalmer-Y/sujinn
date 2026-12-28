@@ -25,11 +25,12 @@ cost or CPS conclusions. For a real R0 run, freeze a real price table with:
 }
 ```
 
-When a schedule is present, `ModelPrice.time_of_day` must be `"peak"` or
-`"off_peak"`. `PriceTable::cost()` selects the row using the current UTC time
-converted by `utc_offset_minutes`; `cost_at()` is deterministic for tests and
-reports. A row without `time_of_day` is a fallback. Historical costs stay fixed
-in each run/event record and are not recomputed when the table changes.
+When a schedule is present, the `"peak"`/`"off_peak"` rows are used by
+`cost()`/`cost_at()` according to the UTC time converted by
+`utc_offset_minutes`; `cost_at_unix_millis()` uses a specific gateway call
+timestamp. A `time_of_day = null` row is the **fixed-base** reference:
+`cost_base()` always uses it, independent of call time. Historical costs stay
+fixed in each run/event record and are not recomputed when the table changes.
 
 ## Real model price used for the DeepSeek pilot
 
@@ -48,3 +49,19 @@ in each run/event record and are not recomputed when the table changes.
   the router bill before treating the R0 cost numbers as final.
 - Holiday pricing is not listed yet (`holidays: []`); do not run a final
   baseline across Chinese legal holidays until the calendar is added.
+
+## Dual price table for the R0.1 measurement fix
+
+`shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28-dual.json` keeps the same
+peak/off-peak schedule and adds a `time_of_day = null` base row equal to the
+published base rates. New `sujinn-eval run` records both:
+
+- `cost_micros` / `cost_components`: actual-time cost, computed per gateway
+  model call using that call's timestamp;
+- `base_cost_micros` / `base_cost_components`: fixed-base cost, computed from
+  the base row regardless of when the call ran.
+
+The report includes a nested `base_pricing` report (same arms, budgets,
+budget curves and comparisons) when every run has a base cost. The primary R0
+report remains the old `...-2026-12-28.json` artifact; the dual table is for
+subsequent runs and must not rewrite historical results.

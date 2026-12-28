@@ -46,6 +46,9 @@ pub struct ArmMetrics {
     /// 重试次数 / 任务数；重试 = attempts-1 的总和。
     #[serde(default)]
     pub retry_rate: f64,
+    /// 发生重试（attempts > 1）的 run 比例。
+    #[serde(default)]
+    pub retry_run_rate: f64,
     /// 任务级 bootstrap 95% CI：success@B。
     #[serde(default)]
     pub success_at_budget_ci95: Option<[f64; 2]>,
@@ -75,6 +78,10 @@ impl ArmMetrics {
             .iter()
             .map(|run| run.attempts.max(1) as usize)
             .sum::<usize>();
+        let retried_runs = arm_runs
+            .iter()
+            .filter(|run| run.attempts.max(1) > 1)
+            .count();
         let successes_at_budget = arm_runs
             .iter()
             .filter(|run| run.success_at_budget())
@@ -200,6 +207,7 @@ impl ArmMetrics {
             } else {
                 (worker_attempts.saturating_sub(run_count) as f64) / groups.len() as f64
             },
+            retry_run_rate: ratio(retried_runs, run_count),
             success_at_budget_ci95,
             cps_at_budget_ci95_micros,
             budget_curve,
@@ -364,10 +372,33 @@ pub struct EvalReport {
     pub boundary_comparisons: Vec<PairedComparison>,
     pub bootstrap_repetitions: u32,
     pub bootstrap_seed: u64,
+    /// 同一批 runs 在固定基础价（time_of_day=null）下的完整报告；
+    /// 只有所有 run 都有 base cost 时才生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_pricing: Option<Box<EvalReport>>,
 }
 
 /// 校验 suite 与 runs 的归属关系，然后按 suite.arms 计算各臂指标。
 pub fn evaluate(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
+    let mut report = evaluate_core(suite, runs)?;
+    if !runs.is_empty() && runs.iter().all(|run| run.base_cost_micros.is_some()) {
+        let base_runs: Vec<EvalRun> = runs
+            .iter()
+            .map(|run| {
+                let mut base = run.clone();
+                base.cost_micros = run.base_cost_micros.unwrap_or_default();
+                base.cost_components = run.base_cost_components.clone().unwrap_or_default();
+                base.base_cost_micros = None;
+                base.base_cost_components = None;
+                base
+            })
+            .collect();
+        report.base_pricing = Some(Box::new(evaluate_core(suite, &base_runs)?));
+    }
+    Ok(report)
+}
+
+fn evaluate_core(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
     let known_tasks: HashSet<&str> = suite.tasks.iter().map(|task| task.id.as_str()).collect();
     let known_arms: HashSet<Arm> = suite.arms.iter().copied().collect();
     for run in runs {
@@ -422,6 +453,7 @@ pub fn evaluate(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
         boundary_comparisons: comparisons(suite, &boundary_runs),
         bootstrap_repetitions: BOOTSTRAP_REPETITIONS,
         bootstrap_seed: BOOTSTRAP_SEED,
+        base_pricing: None,
     })
 }
 
@@ -540,6 +572,8 @@ mod tests {
             success_basis: accepted.then(|| "test".to_string()),
             cost_micros: cost,
             budget_micros: 500,
+            base_cost_micros: None,
+            base_cost_components: None,
             tokens: TokenUsage::new(90, 10, 0, 5, 0),
             cost_components: CostComponents::default(),
             wall_ms: 1_000,
@@ -606,10 +640,44 @@ mod tests {
         let metrics = ArmMetrics::from_runs(Arm::EqualBudgetRetry, &[retried], 1);
         assert_eq!(metrics.worker_attempts, 3);
         assert_eq!(metrics.retry_rate, 2.0);
+        assert_eq!(metrics.retry_run_rate, 1.0);
         let metrics =
             ArmMetrics::from_runs(Arm::NoMemory, &[run("t1", Arm::NoMemory, 0, true, 100)], 1);
         assert_eq!(metrics.worker_attempts, 1);
         assert_eq!(metrics.retry_rate, 0.0);
+        assert_eq!(metrics.retry_run_rate, 0.0);
+    }
+
+    #[test]
+    fn base_pricing_report_uses_fixed_base_costs() {
+        let with_base = |task, arm, repeat, base| {
+            let mut value = run(task, arm, repeat, true, 600);
+            value.base_cost_micros = Some(base);
+            value.base_cost_components = Some(CostComponents::default());
+            value
+        };
+        let runs = vec![
+            with_base("t1", Arm::NoMemory, 0, 100),
+            with_base("t1", Arm::NoMemory, 1, 600),
+            with_base("t1", Arm::Experience, 0, 100),
+            with_base("t1", Arm::Experience, 1, 100),
+        ];
+        let report = evaluate(&suite(), &runs).unwrap();
+        let base = report.base_pricing.as_ref().expect("base pricing report");
+        let no_memory = base
+            .all_arms
+            .iter()
+            .find(|arm| arm.arm == Arm::NoMemory)
+            .unwrap();
+        let experience = base
+            .all_arms
+            .iter()
+            .find(|arm| arm.arm == Arm::Experience)
+            .unwrap();
+        assert_eq!(no_memory.successes_at_budget, 1);
+        assert_eq!(no_memory.success_at_budget, 0.5);
+        assert_eq!(experience.successes_at_budget, 2);
+        assert_eq!(experience.success_at_budget, 1.0);
     }
 
     #[test]

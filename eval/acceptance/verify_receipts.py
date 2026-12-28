@@ -38,6 +38,7 @@ def verify(data: dict, workspace: Path) -> list[dict]:
                     manifest["columns"],
                     manifest.get("rows", []),
                     manifest.get("order_sensitive", False),
+                    manifest.get("normalizers"),
                 )
             )
 
@@ -57,6 +58,7 @@ def verify(data: dict, workspace: Path) -> list[dict]:
                     totals["columns"],
                     totals.get("rows", []),
                     totals.get("order_sensitive", False),
+                    totals.get("normalizers"),
                 )
             )
 

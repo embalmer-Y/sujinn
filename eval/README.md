@@ -4,9 +4,10 @@
 - `fixtures/<task-id>/`：合成夹具，不含真实客户数据。
 - `suites/dev-20.json`：20 个开发/调参任务（5 族各 4 个，K=1）；与 40+8 测试集实例隔离，不能进入最终测试报告。
 - `dev_fixtures/<task-id>/`：开发任务夹具。
-- `acceptance/`：独立 Python 验收器；输入 JSON，输出 `{accepted, success_basis, failure_class, checks}`。
+- `acceptance/`：独立 Python 验收器；输入 JSON，输出 `{accepted, success_basis, failure_class, checks}`。表验收可按列声明可选 `normalizers`（`number` / `basename` / `date`），例如接受 `6 CNY` 与 `6` 等价；旧 suite 未声明时不改变行为。
 - `build_r0.py`：重建夹具和 `r0-main.json` 的生成脚本。
 - `build_dev.py`：重建开发夹具和 `dev-20.json` 的生成脚本。
+- `task-audit-2026-12-28.md`：R0 任务/验收审计与下一版修复项。
 
 预算已用 20 个开发任务的真实 A 臂运行校准：全局统一
 `B = nearest-rank P90 × 1.5 = 9200 micros (CNY 0.0092)`，写入 `dev-20.json`
@@ -163,7 +164,14 @@ smoke 子集示例：
 
 默认情况下，`run` 会调用 `ExperienceBank::validate_for_experiment()`：启用的卡片必须有至少 2 次已验证成功、`harm_rate < 0.05`、来源任务和非空最近验证时间；不满足时在开始运行前拒绝。`--allow-unverified-experience` 只用于 smoke 或候选库调参，不能用于正式 R0 报告。`meta.json` 会记录该开关。
 
-报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、模型成本分项合计（input_uncached/cache_read/cache_write/output/reasoning/tool/other，单位 micros）、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。成本分项目前只覆盖计费模型调用，不包含工具、记忆构建、人工或设备成本。
+报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、模型成本分项合计（input_uncached/cache_read/cache_write/output/reasoning/tool/other，单位 micros）、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。附带 `retry_run_rate`（attempts>1 的 run 比例）；原有 `retry_rate` 保留为额外 worker 会话/任务。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。成本分项目前只覆盖计费模型调用，不包含工具、记忆构建、人工或设备成本。
+
+R0.1 起，网关还提供 `/v1/usage/calls`，返回每次模型调用的开始时间戳与 token
+分项；eval 按每次调用时间选择峰谷价并累加实际成本。价格表若提供
+`time_of_day=null` 的基础价行，run 同时记录 `base_cost_micros` /
+`base_cost_components`；当全部 run 都有基础价成本时，报告附挂嵌套
+`base_pricing`（相同臂/预算/预算曲线/比较的固定基础价报告）。当前主预算 B
+仍共用；若下一轮要分别预注册 base/actual 两套 B，需要在协议里明确并扩字段。
 
 任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式
 40+8 / K=8 / 四臂运行已完成，报告与原始 runs 证据在
