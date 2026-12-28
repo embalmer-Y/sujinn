@@ -29,12 +29,15 @@ if FIXTURES.exists():
 
 ARMS = ["no_memory", "experience", "equal_budget_retry", "selective_injection"]
 BUDGETS = {
-    "file_convert": 400_000,
-    "spreadsheet_cleanup": 400_000,
-    "receipt_archive": 500_000,
-    "research_draft": 800_000,
-    "scheduled_followup": 500_000,
-    "boundary": 300_000,
+    # Unified B calibrated 2026-12-28 from all 20 dev A-arm runs:
+    # P90 6133 micros * 1.5 = 9200 micros. Applies to every task and arm; see
+    # eval/calibrations/2026-12-28-deepseek-v4.1-flash-1214.json.
+    "file_convert": 9_200,
+    "spreadsheet_cleanup": 9_200,
+    "receipt_archive": 9_200,
+    "research_draft": 9_200,
+    "scheduled_followup": 9_200,
+    "boundary": 9_200,
 }
 
 

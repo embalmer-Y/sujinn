@@ -1,0 +1,67 @@
+{
+  "name": "sujinn-r0-dev-seed-candidate",
+  "version": "dev-seed-2026-12-28",
+  "description": "Candidate Task Playbooks for the 5 dev workflow families. NOT verified yet; run dev-20 B arm, then freeze with verified successes and source tasks. Not for the final test set until frozen.",
+  "cards": [
+    {
+      "id": "dev-seed-file-convert",
+      "family": "file_convert",
+      "title": "文件转换通用剧本",
+      "playbook": "适用：把用户文件在 PDF/DOCX/XLSX/PPTX/CSV/MD/TXT 之间转换、合并或拆分。前置：先用 file_list 看清工作区；用 file_read 读文本、pdf_read 读页数/文本、docx_read 或 xlsx_read 读内容，不要只凭文件名猜测。步骤：1) 确认用户要求的目标文件名、格式、顺序和必须保留的文字，原始输入保持不动；2) 内容转换优先用 document_convert，PDF 合并用 pdf_merge，复杂版式/公式可能丢失时要说明限制；3) 写完后用 file_validate、file_read 或 pdf_read 回读，核对存在、页数、表头、关键文字和顺序。AVOID：不要覆盖未同意的原文件，不要漏页/重复页，不要输出空文件，不要在无法读取时编造内容。验收：输出文件存在且可打开，页数/表头/关键文本/顺序符合要求，原始输入仍保留。",
+      "trigger_keywords": ["转换", "PDF", "CSV", "XLSX", "DOCX", "合并"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "dev-seed-spreadsheet",
+      "family": "spreadsheet_cleanup",
+      "title": "表格整理通用剧本",
+      "playbook": "适用：对 CSV/XLSX 做去重、过滤、汇总、排序、按类别拆表或计算。前置：先用 csv_read 或 xlsx_read 读表头，确认列名、列顺序、sheet 名和行尾空字段；不要凭列名猜数据。步骤：1) 按用户规则逐项处理：去重明确保留第一次出现，过滤同时检查状态/金额/日期，汇总按指定键分组并核对总计，排序明确降序和同分规则；2) 写入用户指定的文件名、工作簿和工作表名，只保留要求的 sheets/列，不要把中间表混进结果；3) 写完后用 csv_read 或 xlsx_read 回读，核对表头、行数、关键值、排序和 sheet 名，空字符串保持为空。AVOID：不要把数字格式化成带千分位文本，不要丢掉空备注列，不要随意增减表，不要静默保留空 id/空 customer 等无效行。验收：输出文件存在，表头/sheet 名正确，有效行集合、排序和合计与输入规则一致。",
+      "trigger_keywords": ["表格", "去重", "汇总", "筛选", "排序", "清理", "CSV", "XLSX"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "dev-seed-receipts",
+      "family": "receipt_archive",
+      "title": "票据归档通用剧本",
+      "playbook": "适用：从票据 PDF/图片提取日期、商户、金额、类别，归档并生成清单/汇总/合并 PDF。前置：先用 file_list 列出全部票据；PDF 优先用 pdf_read 读文本层，图片先用 pdf_render 或 ocr_rapid 识别；OCR 结果带置信度，低置信度要标注。步骤：1) 逐张读取，日期统一为 YYYY-MM-DD，金额用数字，类别从用户给出的集合中选择；2) 按用户要求筛选期间、查重、按类别复制归档、按日期排序合并，归档文件名和目录严格按题目要求；3) 生成清单/汇总时使用指定文件名、表头和列顺序，只放符合筛选条件的票据；4) 完成后核对每张票据的路径、日期、金额、合计、清单行数和重复项，原始票据不改。AVOID：不要根据文件名猜日期金额，不要把 OCR 无法识别的值写成确定值，不要漏票、重票或把四月票据归入五月，不要随机猜测合计。验收：清单与归档目录一致，筛选/合计/重复项正确，合并 PDF 页序与日期一致。",
+      "trigger_keywords": ["票据", "归档", "金额", "日期", "清单", "合并"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "dev-seed-research",
+      "family": "research_draft",
+      "title": "资料调研通用剧本",
+      "playbook": "适用：阅读用户提供的资料并写调研简报、对比、回答问题或 DOCX。前置：先读完全部来源文件（md/txt 直接读，pdf 用 pdf_read，docx 用 docx_read），列出文件名和关键事实。需要外部资料才用 web_search/web_fetch，且仅用 allowlist 内来源。步骤：1) 只使用来源中可核对的事实和数字，每条结论标注来源文件名；来源冲突时并列差异；2) 资料不足或问题无法从资料回答时，明确写“资料不足/未提供”，不编造预测、页码或引用；3) 按用户要求的输出文件名和格式写 markdown/txt/docx，结论先行、分点、简洁；4) 完成后逐条核对数字、日期、名称和来源引用。AVOID：不要把推测写成确定事实，不要引用未读过的文件，不要在未要求时生成额外文件，不要把用户资料发到外部搜索。验收：输出文件存在，关键结论/数字/来源引用齐全，没有编造内容，格式符合要求。",
+      "trigger_keywords": ["资料", "调研", "总结", "比较", "报告", "来源", "阅读", "回答"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    },
+    {
+      "id": "dev-seed-followup",
+      "family": "scheduled_followup",
+      "title": "定时摘要与跟进通用剧本",
+      "playbook": "适用：按题目给出的“今天”整理待办、逾期、客户回访、发票或周期性摘要。前置：先确认今天日期，读取源表或记录，保留负责人、期限、状态和来源文件。步骤：1) 按日期和状态筛选：due 早于今天且状态为 open/unpaid 才算逾期，超过 N 天未联系按题目天数计算；2) 输出 CSV/XLSX 时使用指定文件名、表头、列顺序和日期格式，按题目要求排序；3) 写摘要 markdown 时列出每项跟进事项、负责人/期限和来源文件；过期事项明确标注“已过期”，不能列为未来待办；4) 完成后核对边界日期（今天是否算逾期）、行数、合计和来源引用。AVOID：不要漏负责人/期限，不要把 done/cancelled 当待办，不要编造日期，不要把过期事项当作未来事项。验收：清单/摘要包含正确事项和来源，过滤条件与“今天”一致，没有混入过期或无关条目。",
+      "trigger_keywords": ["跟进", "待办", "摘要", "逾期", "日期", "提醒", "任务", "发票"],
+      "source_task_ids": [],
+      "verified_successes": 0,
+      "harm_rate": 0.0,
+      "enabled": true,
+      "last_verified_at": ""
+    }
+  ]
+}

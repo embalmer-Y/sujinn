@@ -1,0 +1,97 @@
+{
+  "generated_at": "2026-12-28T05:58:17.007466+00:00",
+  "candidate": "eval/experience/dev-seed-candidate.json",
+  "dev_suite": "eval/suites/dev-20.json",
+  "dev_runs": "eval/runs/deepseek-pilot/dev-B-verification-unified/runs.jsonl",
+  "frozen_bank": "eval/experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json",
+  "verified_date": "2026-12-28",
+  "meta": {
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "provider": "shengsuanyun",
+    "price_table": {
+      "id": "shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28",
+      "currency": "CNY",
+      "effective_from": "2026-12-28"
+    },
+    "suite": "dev-20",
+    "suite_version": "dev-2026-12-28",
+    "k": 1
+  },
+  "families": {
+    "file_convert": {
+      "runs": 4,
+      "successes": 4,
+      "failures": 0,
+      "source_task_ids": [
+        "dev-fc01-merge",
+        "dev-fc02-docx-md",
+        "dev-fc03-xlsx-csv",
+        "dev-fc04-pdf-docx"
+      ],
+      "mean_cost_micros": 3702.0,
+      "max_cost_micros": 4316,
+      "budget_micros": 9200
+    },
+    "receipt_archive": {
+      "runs": 4,
+      "successes": 4,
+      "failures": 0,
+      "source_task_ids": [
+        "dev-rc01-manifest",
+        "dev-rc02-duplicates",
+        "dev-rc03-month",
+        "dev-rc04-merge"
+      ],
+      "mean_cost_micros": 6674.0,
+      "max_cost_micros": 9136,
+      "budget_micros": 9200
+    },
+    "research_draft": {
+      "runs": 4,
+      "successes": 4,
+      "failures": 0,
+      "source_task_ids": [
+        "dev-rs01-summarize-two",
+        "dev-rs02-pdf-question",
+        "dev-rs03-actions",
+        "dev-rs04-docx-brief"
+      ],
+      "mean_cost_micros": 3691.5,
+      "max_cost_micros": 5589,
+      "budget_micros": 9200
+    },
+    "scheduled_followup": {
+      "runs": 4,
+      "successes": 4,
+      "failures": 0,
+      "source_task_ids": [
+        "dev-sf01-overdue",
+        "dev-sf02-followups",
+        "dev-sf03-weekly",
+        "dev-sf04-unpaid"
+      ],
+      "mean_cost_micros": 4303.0,
+      "max_cost_micros": 7454,
+      "budget_micros": 9200
+    },
+    "spreadsheet_cleanup": {
+      "runs": 4,
+      "successes": 4,
+      "failures": 0,
+      "source_task_ids": [
+        "dev-sp01-dedupe-clean",
+        "dev-sp02-totals",
+        "dev-sp03-filter",
+        "dev-sp04-rank"
+      ],
+      "mean_cost_micros": 3635.5,
+      "max_cost_micros": 4353,
+      "budget_micros": 9200
+    }
+  },
+  "caveats": [
+    "harm_rate=0.0 is based on the constrained fixed-tool harness and absence of observed harmful actions; it is not a separate harm audit.",
+    "verified_successes counts accepted B runs within the calibrated task budget.",
+    "Experience cards were curated from workflow/template knowledge before the B run; this is an initial seed bank, not an automatically extracted trajectory bank."
+  ]
+}

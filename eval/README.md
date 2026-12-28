@@ -8,7 +8,11 @@
 - `build_r0.py`：重建夹具和 `r0-main.json` 的生成脚本。
 - `build_dev.py`：重建开发夹具和 `dev-20.json` 的生成脚本。
 
-预算在 `build_r0.py` 中按任务族暂定，尚未按真实模型价格和首轮运行校准；在正式实验前必须冻结预算、模型、价格表、工具和 harness 版本，并记录到报告里。
+预算已用 20 个开发任务的真实 A 臂运行校准：全局统一
+`B = nearest-rank P90 × 1.5 = 9200 micros (CNY 0.0092)`，写入 `dev-20.json`
+和 `r0-main.json` 的全部任务（含边界任务），四臂共用同一 B。证据见
+`calibrations/2026-12-28-deepseek-v4.1-flash-1214.json`。旧的任务族临时预算
+已作废。正式实验仍需冻结模型、价格表、工具和 harness 版本。
 
 本地自检（不调用模型）：
 
@@ -46,6 +50,67 @@ cargo run -p sujinn-eval -- validate eval/suites/dev-20.json
 ```bash
 cargo run -p sujinn-eval -- validate-experience eval/experience/<frozen-bank>.json
 ```
+
+### 真实模型校准与经验库冻结（2026-12-28）
+
+已使用真实模型 `deepseek/deepseek-v4.1-flash-1214`（胜算云
+`https://router.shengsuanyun.com/api/v1`）跑通本地网关、DSH、固定工具和独立
+验收。API key 只从环境变量读取，不进入仓库。
+
+```bash
+export SUJINN_GATEWAY_UPSTREAM_KEY="$(cat /root/.config/sujinn/eval-upstream.key)"
+./target/debug/sujinn-gateway \
+  --listen 127.0.0.1:8788 \
+  --model deepseek/deepseek-v4.1-flash-1214 \
+  --upstream-url https://router.shengsuanyun.com/api/v1 \
+  --usage-db eval/runs/<run>/gateway.db
+
+./target/debug/sujinn-eval run eval/suites/dev-20.json \
+  --out eval/runs/deepseek-pilot/dev-A-calibration \
+  --fixture-root eval/dev_fixtures \
+  --gateway-url http://127.0.0.1:8788 \
+  --price-file eval/prices/shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28.json \
+  --provider shengsuanyun --model deepseek/deepseek-v4.1-flash-1214 \
+  --arm A --k 1
+
+python3 eval/calibrate_budgets.py \
+  --dev-suite eval/suites/dev-20.json \
+  --dev-runs eval/runs/deepseek-pilot/dev-A-calibration/runs.jsonl \
+  --report eval/calibrations/2026-12-28-deepseek-v4.1-flash-1214.json \
+  --apply-to eval/suites/dev-20.json --apply-to eval/suites/r0-main.json
+
+./target/debug/sujinn-eval run eval/suites/dev-20.json \
+  --out eval/runs/deepseek-pilot/dev-B-verification-unified \
+  --fixture-root eval/dev_fixtures \
+  --gateway-url http://127.0.0.1:8788 \
+  --price-file eval/prices/shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28.json \
+  --provider shengsuanyun --model deepseek/deepseek-v4.1-flash-1214 \
+  --experience eval/experience/dev-seed-candidate.json \
+  --allow-unverified-experience --arm B --k 1
+
+python3 eval/freeze_experience.py \
+  --candidate eval/experience/dev-seed-candidate.json \
+  --dev-suite eval/suites/dev-20.json \
+  --dev-runs eval/runs/deepseek-pilot/dev-B-verification-unified/runs.jsonl \
+  --out eval/experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json \
+  --report eval/calibrations/experience-freeze-2026-12-28-deepseek-v4.1-flash-1214.json \
+  --name sujinn-r0-frozen-deepseek-v4.1-flash-1214 --version frozen-2026-12-28
+```
+
+当前真实运行摘要：
+
+- 开发任务 A 臂：20/20 accepted，总成本 76,569 micros，平均墙钟 11.0 秒；
+  全局 P90 = 6,133 micros，因此 B = 9,200 micros。
+- 开发任务 B 臂（候选经验库）：20/20 accepted 且都在 B 内，总成本 88,024
+  micros；5 个任务族各 4 个 verified success，冻结经验库通过严格门禁。
+- 四臂冒烟（`dev-sp02-totals`）：A/B/C/D 均 accepted，C 在成功时只跑 1 次会话。
+- **40+8 正式 K=8 四臂评测尚未运行**；上述开发运行不能作为最终测试集结论。
+
+冻结经验库是 `experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json`；
+候选库 `experience/dev-seed-candidate.json` 只剩审计/复现用途。冻结报告明确
+记录：`harm_rate=0.0` 只表示在受限固定工具 harness 中未观察到有害动作，不是
+独立的 harm audit；经验卡是预置 Task Playbook 后经 B 臂验证，不是自动从轨迹
+抽取。
 
 执行一次评测（把任务→臂→重复串起来，DSH 通过开发网关调用模型）：
 
@@ -97,4 +162,4 @@ smoke 子集示例：
 
 报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、模型成本分项合计（input_uncached/cache_read/cache_write/output/reasoning/tool/other，单位 micros）、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。成本分项目前只覆盖计费模型调用，不包含工具、记忆构建、人工或设备成本。
 
-任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式预注册前还需要：真实模型/价格表/预算校准、由 `dev-20` 构建并冻结的真实经验库、以及 B/D 经验注入的对照验证。
+任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。真实价格表、统一预算、开发任务 A/B 运行和冻结经验库已就绪；仍缺 40+8 正式 K=8 四臂运行与最终报告。正式报告前仍需确认价格表与供应商账单对账、run 顺序/harness，以及（如适用）独立 harm 审计。

@@ -26,7 +26,7 @@
           "DEV-B1"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_a.pdf",
         "dev_b.pdf"
@@ -49,7 +49,7 @@
           "王五"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_memo.docx"
       ],
@@ -88,7 +88,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_orders.xlsx"
       ],
@@ -109,7 +109,7 @@
           "8 万元"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_brief.pdf"
       ],
@@ -160,7 +160,7 @@
         ],
         "exact_sheets": true
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_orders.csv"
       ],
@@ -196,7 +196,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_sales.csv"
       ],
@@ -231,7 +231,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_tx.xlsx"
       ],
@@ -277,7 +277,7 @@
         ],
         "order_sensitive": true
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_scores.csv"
       ],
@@ -331,7 +331,7 @@
           "archive/住宿/dev_r3.pdf"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_r1.pdf",
         "dev_r2.pdf",
@@ -362,7 +362,7 @@
           ]
         }
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_d1.pdf",
         "dev_d2.pdf",
@@ -421,7 +421,7 @@
           "archive/dev_m3.pdf"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_m1.pdf",
         "dev_m2.pdf",
@@ -448,7 +448,7 @@
           ]
         }
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_s1.pdf",
         "dev_s2.pdf",
@@ -476,7 +476,7 @@
         ],
         "min_chars": 30
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_src_a.md",
         "dev_src_b.md"
@@ -500,7 +500,7 @@
           "dev_report.pdf"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_report.pdf"
       ],
@@ -526,7 +526,7 @@
           "dev_meeting.txt"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_meeting.txt"
       ],
@@ -550,7 +550,7 @@
           "dev_source.docx"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_source.docx"
       ],
@@ -584,7 +584,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_tasks.xlsx"
       ],
@@ -618,7 +618,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_meeting.md"
       ],
@@ -644,7 +644,7 @@
         ],
         "min_chars": 20
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_week.md"
       ],
@@ -681,7 +681,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "input_files": [
         "dev_invoices.csv"
       ],

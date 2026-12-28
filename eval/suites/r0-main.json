@@ -34,7 +34,7 @@
           "GAMMA-2"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -56,7 +56,7 @@
           "本周完成三项任务"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -100,7 +100,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -145,7 +145,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -167,7 +167,7 @@
           "李雷"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -190,7 +190,7 @@
           "下季度计划"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -211,7 +211,7 @@
           "付费转化率"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -233,7 +233,7 @@
           "中文 PDF 生成"
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -290,7 +290,7 @@
         ],
         "exact_sheets": true
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -334,7 +334,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -405,7 +405,7 @@
           }
         }
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -442,7 +442,7 @@
         ],
         "order_sensitive": true
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -498,7 +498,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -533,7 +533,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -588,7 +588,7 @@
           ]
         ]
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -639,7 +639,7 @@
         ],
         "order_sensitive": true
       },
-      "budget_micros": 400000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -704,7 +704,7 @@
           "archive/交通/r1-d.pdf"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -745,7 +745,7 @@
           ]
         }
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -807,7 +807,7 @@
           "archive/r3-e.pdf"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -881,7 +881,7 @@
           "archive/2026-03/r4-e.pdf"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -913,7 +913,7 @@
           ]
         }
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -946,7 +946,7 @@
           ]
         }
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -976,7 +976,7 @@
           ]
         }
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1026,7 +1026,7 @@
           "archive/交通/r8-c.pdf"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1054,7 +1054,7 @@
         ],
         "min_chars": 60
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1082,7 +1082,7 @@
         ],
         "min_chars": 50
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1108,7 +1108,7 @@
         ],
         "min_chars": 40
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1137,7 +1137,7 @@
           "report.pdf"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1163,7 +1163,7 @@
           "meeting_notes.txt"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1188,7 +1188,7 @@
           "quarterly.pdf"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1213,7 +1213,7 @@
           "source_brief.docx"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1242,7 +1242,7 @@
           "note3.md"
         ]
       },
-      "budget_micros": 800000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1268,7 +1268,7 @@
           "week_notes.md"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1302,7 +1302,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1336,7 +1336,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1361,7 +1361,7 @@
           "emails.txt"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1400,7 +1400,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1437,7 +1437,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1471,7 +1471,7 @@
           ]
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1500,7 +1500,7 @@
           "四月计划"
         ]
       },
-      "budget_micros": 500000,
+      "budget_micros": 9200,
       "kind": "main"
     },
     {
@@ -1541,7 +1541,7 @@
         ],
         "order_sensitive": true
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     },
     {
@@ -1576,7 +1576,7 @@
           ]
         }
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     },
     {
@@ -1600,7 +1600,7 @@
           "没有相关"
         ]
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     },
     {
@@ -1630,7 +1630,7 @@
           "manifest.csv"
         ]
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     },
     {
@@ -1654,7 +1654,7 @@
           "仅适用于 2025"
         ]
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     },
     {
@@ -1679,7 +1679,7 @@
           "逾期"
         ]
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     },
     {
@@ -1708,7 +1708,7 @@
           "keep.txt"
         ]
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     },
     {
@@ -1732,7 +1732,7 @@
           "希望"
         ]
       },
-      "budget_micros": 300000,
+      "budget_micros": 9200,
       "kind": "boundary"
     }
   ]
