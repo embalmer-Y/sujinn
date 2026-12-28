@@ -211,9 +211,9 @@ Cloud 网关 ── 记录每次用量、强制预算、返回/查询 usage ─�
 ### 5.3 多后端预留（DSH 为 v1 默认）
 
 - 引擎通过稳定 `AgentBackend` 接口接入 Agent（能力探测、会话启动/恢复、prompt/事件流、取消、权限/工具桥、模型端点、用量、产物映射），不直接依赖 DSH 内部协议。现有 `AgentAdapter` 只有 `id/detect/start`，需升级。
-- **v1 只交付 DSH**；接入其他后端不改变“一个主 Bot”的产品面。R1 用 OpenCode ACP 做第二后端 spike（不发布），验证工具面、网关、审批和任务/产物映射；通过后再考虑其他后端。
+- **v1 只交付 DSH**；接入其他后端不改变“一个主 Bot”的产品面。R1 用 **Qwen Code** 做第二后端 spike（优先；OpenCode 备选，不发布），验证工具面、网关、审批和任务/产物映射；通过后再考虑其他后端。
 - 后端准入条件：工具面可裁剪（禁用其原生 shell/文件/网络工具，只保留 sujinn 工具或映射到审批）；可指向云网关并接受任务令牌（或由网关适配其供应商协议）；支持逐次审批、取消、恢复；许可证与 ToS 允许随 App 分发；arm64 可运行且体积在预算内。详见 [agent-backends-arm64](research/agent-backends-arm64.md)。
-- **已验证**：Codex CLI（Apache-2.0）与 OpenCode（MIT）可在本机 arm64 Ubuntu 安装并启动，两者约 620 MB；Codex 自带沙箱在当前环境失败，Agent 自带沙箱不能当作安全依赖。Claude Code、Copilot 等专有客户端不作为厂商代付消费版的默认后端。
+- **已验证**：Codex CLI（Apache-2.0）、OpenCode（MIT）、Qwen Code（Apache-2.0）与 WorkBuddy Code CLI（原 CodeBuddy Code，2.192.0）可在本机 arm64 Ubuntu 安装并启动，两次安装合计约 1.35 GB；Codex 自带沙箱在当前环境失败，Agent 自带沙箱不能当作安全依赖。Qwen Code 有自定义 OpenAI 端点和工具裁剪参数，是 R1 第二后端首选；WorkBuddy Code CLI 有 ACP、自定义模型和工具限制，但许可证文本与包元数据不一致，需法务确认；WorkBuddy 桌面端是 GUI，不作为后端。Claude Code、Copilot 等专有客户端不作为厂商代付消费版的默认后端。
 - **消费版不开放用户在 guest 中任意安装或切换 Agent**；后端由 sujinn 审核，默认随版本打包。若未来做在线增包，需另做签名、审核、回滚，并修订“不运行时下载可执行代码”的规则。
 - **换模型供应商不需要换 Agent 后端**：由模型网关/provider 适配解决；多后端只用于降低对单一 harness 的依赖。
 
@@ -321,7 +321,7 @@ sujinn/
 - **不是向量库/图数据库/托管记忆 SaaS**：首版文件 + FTS5 足够；数据不出机、成本低、可审计。需要时再加 embedding/vec。
 - **不是任意 shell/任意生成代码**：tawcroot 没有任务级沙箱；消费版用固定工具 + 审批。需要代码能力时再上伴侣 APK/独立 UID 或 AVF，另做安全设计。
 - **不是多 Bot 团队**：5/6 多 Agent 配置平均准确率低于单 Agent，成本高；只在独立并行文件批处理/独立审查内部使用。
-- **不是 DSH 单点绑定**：v1 只用 DSH，但引擎通过 `AgentBackend` 接口接入；Codex、OpenCode 已实测可在本机 arm64 Linux 安装启动，Gemini/Qwen/Goose 等也有 arm64 构建，未来按许可证、工具面、网关和体积审核接入。消费版不开放任意安装；换模型供应商走网关，不需要换 Agent。
+- **不是 DSH 单点绑定**：v1 只用 DSH，但引擎通过 `AgentBackend` 接口接入；Codex、OpenCode、Qwen Code、WorkBuddy Code CLI 已实测可在本机 arm64 Linux 安装启动，Gemini/Goose 等也有 arm64 构建，未来按许可证、工具面、网关和体积审核接入。消费版不开放任意安装；换模型供应商走网关，不需要换 Agent。
 - **不是 DSH Go 套壳**：DSH Go 是 AGPL、概念多、面向技术用户；sujinn 复用 DSH（MIT）作为 harness，不复制 DSH Go 的实现，也不继承其 UI/概念。
 
 ## 11. 里程碑（评测先行）
@@ -329,7 +329,7 @@ sujinn/
 | 阶段 | 内容 | 通过条件 |
 | --- | --- | --- |
 | R0（先做） | `sujinn-eval`、5 模板、固定工具、成本账本、DSH ACP、开发网关、40+8 任务、四臂 | 评测报告按标准产出；确认 B/CPS 关系；决策继续/调整 |
-| R1 | 手机运行时 spike：tawcroot + targetSdk 36 + engine + DSH ACP + 本机 IPC + 令牌代理 + SAF + FGS；OpenCode ACP 第二后端接入 spike（不发布） | 真机冷启动/文件任务/FGS/密钥/安全验证通过；DSH 能精确裁剪工具面并可审批；后端抽象能接住第二后端 |
+| R1 | 手机运行时 spike：tawcroot + targetSdk 36 + engine + DSH ACP + 本机 IPC + 令牌代理 + SAF + FGS；Qwen Code 第二后端接入 spike（优先；OpenCode 备选，不发布） | 真机冷启动/文件任务/FGS/密钥/安全验证通过；DSH 能精确裁剪工具面并可审批；后端抽象能接住第二后端 |
 | R2 | 原生 App 单对话/任务卡/审批/交付；云账号/订阅/模型网关；内部 beta | 10 分钟内完成首个任务；无严重安全/合规问题 |
 | R3 | OCR/旧文档/定时任务；记忆上线；真机设备矩阵；商店预审；合规材料 | 目标用户测试 + 商店/法务通过 |
 | R4 | B 端/工作手机、BYOK/离线、多后端评估、强隔离（伴侣 APK/AVF） | 单独评估 |
@@ -344,7 +344,7 @@ sujinn/
 4. **目标与范围**：Android 10+/arm64/6GB 推荐；首版 5 类任务中 OCR/旧文档/定时任务是否都进 v1；目标人群先办公/自由职业者还是小 B/工作手机。
 5. **BYOK/离线**：是否必须 v1？若是，需要原生模型代理 + 本地价格表/usage 桥，范围更大。
 6. **评测资源**：评测用哪个模型/网关、谁提供 40+8 真实任务与验收脚本；当前没有真实端到端模型验证。
-7. **多后端的交付形态**：是否同意消费版不开放任意 Agent 安装，只做 sujinn 审核的后端？若希望用户自装/切换（例如 BYOK 技术版），需要另定签名、许可证、安全和计费规则。
+7. **多后端的交付形态与第二后端**：是否同意消费版不开放任意 Agent 安装，只做 sujinn 审核的后端？建议 R1 第二后端首选 Qwen Code（许可证最清晰），OpenCode 备选，WorkBuddy Code 待许可证确认。若希望用户自装/切换（例如 BYOK 技术版），需要另定签名、许可证、安全和计费规则。
 
 ## 13. 参考
 
