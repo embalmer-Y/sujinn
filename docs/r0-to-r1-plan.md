@@ -25,9 +25,9 @@ dev-20 A 重校准**；独立 holdout、Android 工具链/许可证决定、R1 �
 **实施记录（2026-12-29，R1 引擎级）**：开发网关新增本地任务令牌管理接口
 （`POST /v1/task-tokens`、`GET /v1/task-tokens/current`、
 `DELETE /v1/task-tokens/{token_id}`），按 token 的模型 allowlist、TTL 和
-逐调用价格账本检查预算，超出返回 402；可用 `--require-task-tokens` 拒绝旧
+累计总 token 检查预算，超出返回 402；可用 `--require-task-tokens` 拒绝旧
 无预算 token。引擎新增 `TaskBudget` / `AttemptLease`：每次尝试只拿剩余预算，
-成本或尝试上限到达后拒绝新尝试，为 C 臂 token 轮换提供契约。测试覆盖签发/
+token 或尝试上限到达后拒绝新尝试，为 C 臂 token 轮换提供契约。测试覆盖签发/
 预算耗尽/撤销/过期/模型不允许/管理接口隔离。详见
 `docs/task-token-contract.md`。尚未完成：并发预留、App token proxy/Keystore/
 账号鉴权、正式云控制面与 DSH 编排接线。真实 DSH 负向集成测试已手动运行
@@ -45,7 +45,9 @@ dev-20 A 重校准**；独立 holdout、Android 工具链/许可证决定、R1 �
 tokens/success、token 预算曲线、token 比较、总 token/分位/五桶和
 缓存命中率；C 臂按累计总 token 停止重试；`meta.json` 记录 token 为主预算。
 生成 `eval/suites/r0.1-token-candidate.json`（不是独立 holdout），价格/成本
-字段降级为诊断。R0 后验 token 诊断：A/B/C/D 为
+字段降级为诊断。另同步把 R1 网关任务令牌预算、引擎 `TaskBudget` 和 5 个
+模板预算统一为 token（网关按累计 token 拒绝，模板暂用 40305）；R0 后验
+token 诊断：A/B/C/D 为
 89.3%/91.9%/88.8%/90.9%，A−B 仍不显著（约 −2.6pp，p≈0.32），缓存命中率
 95.3–95.9%；这只是诊断，不替代预注册结果。独立 holdout、正式 token 预算
 重跑、Android 工具链/许可证仍未完成。
@@ -163,7 +165,7 @@ R1 还需要两个前置决定：tawc GPL-3.0 与 App/engine 许可证如何兼�
    安全解包、独立服务槽、许可证接受、卸载，补一个可运行的本地 directory
    与 Service Manager 端到端测试；真实生产 key 和商店政策留在 R3。
 
-验收：负向工具裁剪测试、token 预算拒绝测试、usage/price 账本一致性测试、
+验收：负向工具裁剪测试、token 预算拒绝测试、usage/token 账本一致性测试、
 服务槽端到端测试。全部不依赖真实厂商 key 也能跑（本地网关/mock 上游）。
 
 ### 2.3 Android 最小闭包（工具链就绪后）

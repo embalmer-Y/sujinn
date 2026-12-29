@@ -74,9 +74,9 @@ pub struct AcceptanceSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSpec {
-    /// 未校准前为空；R0 评测用任务预算校准。
+    /// 任务的总 token 预算（`tokens.total`）；未校准时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_micros: Option<u64>,
+    pub budget_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_seconds: Option<u64>,
     #[serde(default = "default_max_attempts")]
@@ -86,7 +86,7 @@ pub struct BudgetSpec {
 impl Default for BudgetSpec {
     fn default() -> Self {
         Self {
-            cost_micros: None,
+            budget_tokens: None,
             wall_seconds: None,
             max_attempts: default_max_attempts(),
         }
@@ -181,8 +181,8 @@ impl Template {
         if self.budget.max_attempts == 0 {
             bail!("template {} budget.max_attempts must be > 0", self.id);
         }
-        if self.budget.cost_micros == Some(0) {
-            bail!("template {} budget.cost_micros must be > 0", self.id);
+        if self.budget.budget_tokens == Some(0) {
+            bail!("template {} budget.budget_tokens must be > 0", self.id);
         }
         if self.budget.wall_seconds == Some(0) {
             bail!("template {} budget.wall_seconds must be > 0", self.id);
@@ -276,6 +276,7 @@ mod tests {
         for template in registry.iter() {
             assert!(!template.tool_allowlist.is_empty());
             assert!(template.tool_allowlist.iter().all(|tool| !tool.is_empty()));
+            assert_eq!(template.budget.budget_tokens, Some(40_305));
         }
     }
 

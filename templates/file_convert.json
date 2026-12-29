@@ -65,6 +65,7 @@
     ]
   },
   "budget": {
+    "budget_tokens": 40305,
     "wall_seconds": 1800,
     "max_attempts": 2
   }

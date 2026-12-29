@@ -263,6 +263,11 @@ V_run = (¥, token_in, token_out, cache_read, cache_write, reasoning,
 | 无成本/价格/交付状态 | 无价格表、无 `task.outcome`、无评测模块 | 新增价格表、`task.outcome`、评测/报表 |
 | 成功口径 | 现有 `task.all_done`（全部子任务验收） | 以 `task.outcome` 为唯一成功事实源 |
 
+> 2026-12-29 口径修订：R0.1/R1 任务预算统一为总 token（eval `budget_tokens`、
+> 网关任务令牌 `budget_tokens`、engine `TaskBudget`）；`cost_micros` 继续用于
+> 成本账、价格表与账单，不用于任务预算门控。上表“预算只有 token → 新增
+> cost_micros 预算”的旧要求由本次修订取代。
+
 > 兼容：保留 `attempts.tokens` 与 `worker.status usage` 旧事件，旧 UI 回退读取；新报表以 `usage.recorded` 聚合。**不要为了成本改 events 表结构**。
 
 ## 6. 评测协议
@@ -275,7 +280,7 @@ V_run = (¥, token_in, token_out, cache_read, cache_write, reasoning,
 - 20 个开发任务调 B；最终测试集只评估，不调参。经验集与测试集实例隔离；测试期间冻结记忆库，不允许验收标签写入。
 - 设备：至少低/中/高三档各一台；记录 build/内核/Android 版本；VIP 模块关闭；环境、充电、电量、亮度、温度控制在协议内。
 
-**R0 实现注记（2026-12-28）**：四臂已接入 `DshEvalBackend`。B 注入同任务族冻结库 top-2 卡片到任务提示；D 在同族且提示命中触发词时注入（当前为单轮 Worker 下的相关性门控近似，多轮/阶段切换门控待补）；C 使用同一任务工作区、最多 4 次新会话、共享任务预算，每次会话使用独立任务令牌并按网关用量累加成本；A/B/D 各 1 次会话。每次 run 记录 `attempts`，报告给 `worker_attempts` 与 `retry_rate`。I/O 顺序仍为 task→arm→repeat。测试集是 48 个任务；另有 20 个实例隔离的开发任务（`eval/suites/dev-20.json`，K=1）用于调 B 和构建候选经验库。正式 run 默认用 `validate_for_experiment` 要求启用卡片至少 2 次验证成功、有害率 <5%、有来源任务和最近验证时间；合成/候选库需 `--allow-unverified-experience`。冻结真实经验库已由 20 个开发任务构建（`eval/experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json`；真实模型 B 臂 20/20 accepted 且都在统一预算内，5 张卡各 4 次 verified success）；统一 B 由开发任务 A 臂 P90×1.5 校准为 9200 micros。`eval/experience/smoke-synthetic.json` 仅用于管道联调，不能用于 R0 结论。40+8 正式 K=8 四臂运行已完成（1536 次真实模型运行；A/B/C/D success@B 65.9%/60.9%/66.4%/63.3%，主集无显著记忆收益；本地模型成本约 ¥15.20），报告见 `eval/reports/r0-2026-12-28-deepseek-v4.1-flash-1214/`。该轮 B 按谷时开发 A 臂校准但正式运行跨越峰时（430 个 accepted 超 B），下一轮须固定价格场景或按同一峰谷口径校准预算；当前经验库不进入产品默认。
+**R0 实现注记（2026-12-28）**：四臂已接入 `DshEvalBackend`。B 注入同任务族冻结库 top-2 卡片到任务提示；D 在同族且提示命中触发词时注入（当前为单轮 Worker 下的相关性门控近似，多轮/阶段切换门控待补）；C 使用同一任务工作区、最多 4 次新会话、共享任务预算，每次会话使用独立任务令牌并按网关用量累加成本；A/B/D 各 1 次会话。每次 run 记录 `attempts`，报告给 `worker_attempts` 与 `retry_rate`。I/O 顺序仍为 task→arm→repeat。测试集是 48 个任务；另有 20 个实例隔离的开发任务（`eval/suites/dev-20.json`，K=1）用于调 B 和构建候选经验库。正式 run 默认用 `validate_for_experiment` 要求启用卡片至少 2 次验证成功、有害率 <5%、有来源任务和最近验证时间；合成/候选库需 `--allow-unverified-experience`。冻结真实经验库已由 20 个开发任务构建（`eval/experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json`；真实模型 B 臂 20/20 accepted 且都在统一预算内，5 张卡各 4 次 verified success）；统一 B 由开发任务 A 臂 P90×1.5 校准为 9200 micros。`eval/experience/smoke-synthetic.json` 仅用于管道联调，不能用于 R0 结论。40+8 正式 K=8 四臂运行已完成（1536 次真实模型运行；A/B/C/D success@B 65.9%/60.9%/66.4%/63.3%，主集无显著记忆收益；本地模型成本约 ¥15.20），报告见 `eval/reports/r0-2026-12-28-deepseek-v4.1-flash-1214/`。该轮 B 按谷时开发 A 臂校准但正式运行跨越峰时（430 个 accepted 超 B）；2026-12-29 已改用总 token 主预算（见下条），当前经验库不进入产品默认。
 
 **R0.1 计费实现注记（2026-12-28，2026-12-29 更新）**：网关记录每次模型调用的开始时间戳并提供 `/v1/usage/calls`；eval 可逐调用按峰谷价累加实际成本，并可记录固定基础价 `base_cost_micros`。这些价格/成本能力保留作 R0 兼容和成本诊断。2026-12-29 的口径决定是：**R0.1 主预算改为总 token**，`budget_tokens` 由 dev-20 A 臂 `tokens.total` 的最近秩 P90×1.5 校准（当前 40305）；缓存命中率单列（dev A 0.9434），不是预算上限。报告新增 `success_at_token_budget`、`tokens_per_success_at_token_budget`、`token_budget_curve`、`token_budget_exhausted_rate`、`total_tokens`/token 分位、`total_token_usage` 五桶合计、token 配对比较；`primary_budget_unit` 和 `meta.json.budgets.primary` 标明 token 主口径。C 臂声明 token 预算时按累计总 token 决定是否继续（旧 suite 才沿用价格预算）。价格双预算（`budget_micros`/`base_budget_micros`、`base_pricing`）降级为可选的历史/诊断能力，不再要求峰谷覆盖的货币校准。协议见 `docs/r0.1-protocol.md`，任务审计见 `eval/task-audit-2026-12-28.md`。当前 token 候选 `eval/suites/r0.1-token-candidate.json` 修复 rs02/receipt/bd04 的验收与提示问题，但不是独立 holdout。报告新增 `retry_run_rate`=attempts>1 的 run 比例；原 `retry_rate` 保留“额外 worker 会话/任务”的含义。R0 冻结结果不变。
 

@@ -6,7 +6,7 @@
 //! - 按 `Authorization: Bearer <token>` 归集用量，token 只存 SHA-256；
 //!   `/v1/usage` 给汇总，`/v1/usage/calls` 给逐次调用（含请求开始时间）。
 //! - 开发/本地模式下可按任务签发短期、带模型和预算上限的任务令牌，并在新
-//!   模型调用前检查累计模型成本；原始 token 只返回一次、库中只存哈希。
+//!   模型调用前检查累计总 token；原始 token 只返回一次、库中只存哈希。
 //!
 //! 这是开发网关，不是生产云控制面：任务令牌管理接口和预算检查只用于
 //! 本地/测试；生产仍需账号鉴权、KMS、限流、撤销与账单对账。
@@ -27,7 +27,6 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sujinn_core::cost::{PriceTable, TokenUsage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -163,22 +162,12 @@ pub struct GatewayConfig {
     /// 任务令牌管理接口的本地开发密钥（`X-Sujinn-Admin`）。生产云控制面由
     /// 账号/订阅与 App 的 token proxy 取代；未配置时管理接口关闭。
     pub task_token_admin: Option<String>,
-    /// 用于估算任务令牌已花费金额的价格表。只有配置价格表的网关才允许签发
-    /// 计预算的任务令牌。
-    pub pricing: Option<GatewayPricing>,
     /// true 时拒绝所有未在网关登记的任务令牌（生产路径）；false 兼容旧 eval
     /// 的无预算原始 token。
     pub require_task_tokens: bool,
     /// Mock 模式下的脚本化工具调用；第一次请求返回工具调用，看到 tool
     /// 结果后返回 `mock_reply`。仅用于开发/集成测试。
     pub mock_tool_call: Option<MockToolCall>,
-}
-
-#[derive(Debug, Clone)]
-pub struct GatewayPricing {
-    /// 价格表里的 provider 名称（例如 `shengsuanyun` 或 `sujinn-gateway`）。
-    pub provider: String,
-    pub table: PriceTable,
 }
 
 impl Default for GatewayConfig {
@@ -189,7 +178,6 @@ impl Default for GatewayConfig {
             upstream_base_url: None,
             upstream_api_key: None,
             task_token_admin: None,
-            pricing: None,
             require_task_tokens: false,
             mock_tool_call: None,
         }
@@ -224,34 +212,6 @@ impl GatewayState {
 
     pub fn config(&self) -> &GatewayConfig {
         &self.config
-    }
-
-    /// 累计某个任务令牌已发生的模型成本。按逐次调用时间和实际峰谷价计费，
-    /// 与 eval 的 `cost_micros` 口径一致。
-    fn spent_micros(&self, token_hash: &str) -> anyhow::Result<u64> {
-        let pricing = self
-            .config
-            .pricing
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("gateway pricing is not configured"))?;
-        let calls = self.ledger.calls(token_hash)?;
-        let mut total = 0u64;
-        for call in calls {
-            let usage = token_usage_from_buckets(
-                call.prompt_tokens,
-                call.completion_tokens,
-                call.cache_read_tokens,
-                call.reasoning_tokens,
-            );
-            let cost = pricing.table.cost_at_unix_millis(
-                &pricing.provider,
-                &call.model,
-                usage,
-                call.ts_ms,
-            )?;
-            total = total.saturating_add(cost.amount_micros);
-        }
-        Ok(total)
     }
 
     /// 模型调用前的任务令牌检查。返回 `Ok(None)` 表示旧的无预算 token；
@@ -299,22 +259,22 @@ impl GatewayState {
                 &format!("model {model} is not allowed for this task token"),
             ));
         }
-        let spent = match self.spent_micros(&token_hash) {
-            Ok(spent) => spent,
+        let spent = match self.ledger.totals(&token_hash) {
+            Ok(totals) => totals.total_tokens,
             Err(error) => {
                 return Err(error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("failed to price task usage: {error}"),
+                    &format!("failed to read task usage: {error}"),
                 ));
             }
         };
-        if spent >= record.budget_micros {
+        if spent >= record.budget_tokens {
             return Err(error_response_with_type(
                 StatusCode::PAYMENT_REQUIRED,
                 "budget_exhausted",
                 &format!(
-                    "task token budget exhausted: spent {spent} >= budget {} micros",
-                    record.budget_micros
+                    "task token budget exhausted: spent {spent} >= budget {} tokens",
+                    record.budget_tokens
                 ),
             ));
         }
@@ -373,7 +333,7 @@ async fn usage_calls(State(state): State<GatewayState>, headers: HeaderMap) -> R
 
 const TASK_TOKEN_ADMIN_HEADER: &str = "x-sujinn-admin";
 const MAX_TASK_TOKEN_TTL_SECONDS: u64 = 86_400;
-const MAX_TASK_TOKEN_BUDGET_MICROS: u64 = 1_000_000_000_000;
+const MAX_TASK_TOKEN_BUDGET_TOKENS: u64 = 1_000_000_000;
 const MAX_TASK_TOKEN_MODELS: usize = 8;
 
 fn default_task_token_ttl_seconds() -> u64 {
@@ -385,7 +345,7 @@ pub struct MintTaskTokenRequest {
     pub task_id: String,
     pub purpose: String,
     pub models: Vec<String>,
-    pub budget_micros: u64,
+    pub budget_tokens: u64,
     #[serde(default = "default_task_token_ttl_seconds")]
     pub ttl_seconds: u64,
 }
@@ -402,8 +362,9 @@ struct MintedTaskToken {
 struct TaskTokenStatus {
     #[serde(flatten)]
     record: TaskTokenRecord,
-    spent_micros: u64,
-    remaining_micros: u64,
+    spent_tokens: u64,
+    remaining_tokens: u64,
+    cache_hit_rate: Option<f64>,
     expired: bool,
     valid: bool,
 }
@@ -442,12 +403,6 @@ async fn mint_task_token(
     if let Some(response) = task_token_admin_error(&state, &headers) {
         return response;
     }
-    let Some(pricing) = state.config.pricing.as_ref() else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "gateway pricing is not configured; metered task tokens are unavailable",
-        );
-    };
     let task_id = request.task_id.trim().to_string();
     let purpose = request.purpose.trim().to_string();
     if task_id.is_empty() || task_id.chars().count() > 128 {
@@ -459,10 +414,10 @@ async fn mint_task_token(
     if purpose.is_empty() || purpose.chars().count() > 64 {
         return error_response(StatusCode::BAD_REQUEST, "purpose must be 1..=64 characters");
     }
-    if request.budget_micros == 0 || request.budget_micros > MAX_TASK_TOKEN_BUDGET_MICROS {
+    if request.budget_tokens == 0 || request.budget_tokens > MAX_TASK_TOKEN_BUDGET_TOKENS {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "budget_micros must be positive and below the gateway limit",
+            "budget_tokens must be positive and below the gateway limit",
         );
     }
     if request.ttl_seconds == 0 || request.ttl_seconds > MAX_TASK_TOKEN_TTL_SECONDS {
@@ -482,15 +437,6 @@ async fn mint_task_token(
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "model name must be 1..=128 characters",
-            );
-        }
-        if pricing.table.price_for(&pricing.provider, &model).is_err() {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "no price for {}/{} in gateway price table",
-                    pricing.provider, model
-                ),
             );
         }
         if seen.insert(model.clone()) {
@@ -513,7 +459,7 @@ async fn mint_task_token(
         task_id,
         purpose,
         models,
-        budget_micros: request.budget_micros,
+        budget_tokens: request.budget_tokens,
         issued_at_ms,
         expires_at_ms,
         revoked_at_ms: None,
@@ -544,22 +490,26 @@ async fn current_task_token(State(state): State<GatewayState>, headers: HeaderMa
             );
         }
     };
-    let spent_micros = match state.spent_micros(&token_hash) {
-        Ok(spent) => spent,
+    let totals = match state.ledger.totals(&token_hash) {
+        Ok(totals) => totals,
         Err(error) => {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to price task usage: {error}"),
+                &format!("failed to read task usage: {error}"),
             );
         }
     };
+    let spent_tokens = totals.total_tokens;
     let expired = now_ms() >= record.expires_at_ms;
-    let valid = !expired && record.revoked_at_ms.is_none() && spent_micros < record.budget_micros;
-    let remaining_micros = record.budget_micros.saturating_sub(spent_micros);
+    let valid = !expired && record.revoked_at_ms.is_none() && spent_tokens < record.budget_tokens;
+    let remaining_tokens = record.budget_tokens.saturating_sub(spent_tokens);
+    let cache_hit_rate = (totals.prompt_tokens > 0)
+        .then_some(totals.cache_read_tokens as f64 / totals.prompt_tokens as f64);
     Json(TaskTokenStatus {
         record,
-        spent_micros,
-        remaining_micros,
+        spent_tokens,
+        remaining_tokens,
+        cache_hit_rate,
         expired,
         valid,
     })
@@ -893,23 +843,6 @@ fn approx_tokens(text: &str) -> u64 {
     text.chars().count() as u64 / 4 + 1
 }
 
-/// 把供应商 usage 转成 `usage.recorded` 的互斥五桶；`prompt_tokens` 含缓存
-/// 读，`completion_tokens` 含 reasoning。
-fn token_usage_from_buckets(
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    cache_read_tokens: u64,
-    reasoning_tokens: u64,
-) -> TokenUsage {
-    TokenUsage::new(
-        prompt_tokens.saturating_sub(cache_read_tokens),
-        cache_read_tokens,
-        0,
-        completion_tokens.saturating_sub(reasoning_tokens),
-        reasoning_tokens,
-    )
-}
-
 pub fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     hex::encode(digest)
@@ -1016,31 +949,6 @@ mod tests {
         )
     }
 
-    fn task_token_price_table() -> PriceTable {
-        PriceTable {
-            id: "gateway-test".into(),
-            currency: "CNY".into(),
-            effective_from: "2026-12-29".into(),
-            schedule: None,
-            models: ["mock-model", "other-model"]
-                .into_iter()
-                .map(|model| sujinn_core::cost::ModelPrice {
-                    provider: "sujinn-gateway".into(),
-                    model: model.into(),
-                    model_version: None,
-                    input_uncached_micros_per_million_tokens: 1_000_000,
-                    cache_read_micros_per_million_tokens: 0,
-                    cache_write_micros_per_million_tokens: 0,
-                    output_micros_per_million_tokens: 1_000_000,
-                    reasoning_micros_per_million_tokens: 0,
-                    time_of_day: None,
-                    service_tier: None,
-                    notes: None,
-                })
-                .collect(),
-        }
-    }
-
     fn token_gateway(require_task_tokens: bool) -> (GatewayState, UsageLedger) {
         let ledger = UsageLedger::open_in_memory().unwrap();
         let state = GatewayState::new(
@@ -1048,10 +956,6 @@ mod tests {
                 model: "mock-model".into(),
                 mock_reply: "mock answer".into(),
                 task_token_admin: Some("admin-secret".into()),
-                pricing: Some(GatewayPricing {
-                    provider: "sujinn-gateway".into(),
-                    table: task_token_price_table(),
-                }),
                 require_task_tokens,
                 ..GatewayConfig::default()
             },
@@ -1064,7 +968,7 @@ mod tests {
     async fn mint_token(
         client: &reqwest::Client,
         address: SocketAddr,
-        budget_micros: u64,
+        budget_tokens: u64,
         models: &[&str],
     ) -> Value {
         let response = client
@@ -1074,7 +978,7 @@ mod tests {
                 "task_id": "task-1",
                 "purpose": "task",
                 "models": models,
-                "budget_micros": budget_micros,
+                "budget_tokens": budget_tokens,
                 "ttl_seconds": 300
             }))
             .send()
@@ -1167,7 +1071,7 @@ mod tests {
         let minted = mint_token(&client, address, 1, &["mock-model"]).await;
         let token = minted["token"].as_str().unwrap().to_string();
         assert_eq!(minted["task_id"], "task-1");
-        assert_eq!(minted["budget_micros"], 1);
+        assert_eq!(minted["budget_tokens"], 1);
         assert!(
             minted["expires_at_ms"].as_i64().unwrap() > minted["issued_at_ms"].as_i64().unwrap()
         );
@@ -1197,11 +1101,12 @@ mod tests {
             .unwrap();
         assert_eq!(status.status(), StatusCode::OK);
         let status: Value = status.json().await.unwrap();
-        assert!(status["spent_micros"].as_u64().unwrap() > 1);
-        assert_eq!(status["remaining_micros"], 0);
+        assert!(status["spent_tokens"].as_u64().unwrap() > 1);
+        assert_eq!(status["remaining_tokens"], 0);
+        assert!(status["cache_hit_rate"].as_f64().is_some());
         assert_eq!(status["valid"], false);
 
-        // 逐次调用账本 × 价格表 == 任务令牌状态里的已花费金额。
+        // 逐次调用账本 == 任务令牌状态里的已花费 token。
         let calls: Vec<UsageCall> = client
             .get(format!("http://{address}/v1/usage/calls"))
             .bearer_auth(&token)
@@ -1212,23 +1117,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(calls.len(), 1);
-        let table = task_token_price_table();
-        let mut expected = 0u64;
-        for call in &calls {
-            let usage = token_usage_from_buckets(
-                call.prompt_tokens,
-                call.completion_tokens,
-                call.cache_read_tokens,
-                call.reasoning_tokens,
-            );
-            expected = expected.saturating_add(
-                table
-                    .cost_at_unix_millis("sujinn-gateway", &call.model, usage, call.ts_ms)
-                    .unwrap()
-                    .amount_micros,
-            );
-        }
-        assert_eq!(status["spent_micros"].as_u64().unwrap(), expected);
+        let expected: u64 = calls.iter().map(|call| call.total_tokens).sum();
+        assert_eq!(status["spent_tokens"].as_u64().unwrap(), expected);
 
         // 模型 token 不能调用管理接口。
         let response = client
@@ -1238,13 +1128,53 @@ mod tests {
                 "task_id": "other",
                 "purpose": "task",
                 "models": ["mock-model"],
-                "budget_micros": 100,
+                "budget_tokens": 100,
                 "ttl_seconds": 60
             }))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn task_token_status_reports_token_usage_and_cache_hit_rate() {
+        let (state, ledger) = token_gateway(false);
+        let (address, server) = serve(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let minted = mint_token(&client, address, 1_000, &["mock-model"]).await;
+        let token = minted["token"].as_str().unwrap().to_string();
+        let usage = UsageCounts {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+            cache_read_tokens: 40,
+            reasoning_tokens: 5,
+        };
+        ledger
+            .record(
+                &hash_token(&token),
+                "mock-model",
+                &usage,
+                None,
+                1_797_818_400_000,
+            )
+            .unwrap();
+
+        let status = client
+            .get(format!("http://{address}/v1/task-tokens/current"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(status["spent_tokens"], 120);
+        assert_eq!(status["remaining_tokens"], 880);
+        assert_eq!(status["cache_hit_rate"], 0.4);
+        assert_eq!(status["valid"], true);
         server.abort();
     }
 
@@ -1290,7 +1220,7 @@ mod tests {
             task_id: "task-expired".into(),
             purpose: "task".into(),
             models: vec!["mock-model".into()],
-            budget_micros: 1_000_000,
+            budget_tokens: 1_000_000,
             issued_at_ms: now_ms() - 2_000,
             expires_at_ms: now_ms() - 1,
             revoked_at_ms: None,

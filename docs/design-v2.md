@@ -151,7 +151,7 @@
 
 | 对象 | 关键字段 | 作用 |
 | --- | --- | --- |
-| Task | id、template_id、intent、status、budget_micros、outcome、success_basis、created_at/completed_at | 用户可见的任务；不含 project/bot |
+| Task | id、template_id、intent、status、budget_tokens、outcome、success_basis、created_at/completed_at | 用户可见的任务；不含 project/bot |
 | Attempt | task_id、step、status、model、tokens/cost、error_class | 每次执行/重试；成本归集 |
 | Artifact | task_id、sha256、path、kind、bytes、source、retained | staging/交付物、来源与回滚 |
 | Approval | task_id、kind、payload、status、decided_at | 危险动作/澄清/超预算 |
@@ -203,7 +203,7 @@ App（用户登录态在 Keystore）
   ▼
 Sujinn Cloud ── 持有厂商 Key（KMS）──> DeepSeek / 通义 / 智谱 / 豆包 / Kimi
   ▲
-  │  任务令牌：user、task、models、budget、TTL、purpose
+  │  任务令牌：user、task、models、budget_tokens、TTL、purpose
   │
 Engine ──（token.mint）──> App 原生令牌代理
 Engine/DSH ── HTTPS model call（Bearer 任务令牌）──> Cloud 网关
@@ -217,7 +217,7 @@ Cloud 网关 ── 记录每次用量、强制预算、返回/查询 usage ─�
 - **默认路径不提供 BYOK/离线**：默认用户不直接配置 API Key；技术用户后续可通过 Pro 模式 + 原生模型代理（Key 在 Keystore，不进 guest）。**例外**：可选 CLI 服务允许用户自有账号/API Key，随 R2 内测前移（§5.4），不改变默认网关路径。本地小模型只做辅助，不做主循环。
 - **模型策略**：默认便宜档（DeepSeek-Flash / GLM-5.3-Flash / Qwen-Flash / Doubao Turbo 等，按 2026-12 价格与实测）；强模型只做复杂规划/验收/疑难修复；简单步骤关闭或降低 reasoning；稳定前缀、缓存、任务预算、重试上限；用户不选模型。
 - **提示/缓存结构**：系统提示、工具 schema、任务模板前缀固定；记忆作为后置消息/独立块，不重排前缀；任务内冻结记忆快照；记录 cache_read/cache_write 与命中率；缓存命中率是一线成本指标。
-- **成本账**：按 `eval-standard-v1.md`；云网关为现金成本权威，Engine 记录任务/成功/预算；月度对账；不把 token 直接当用户价格。
+- **成本账**：按 `eval-standard-v1.md`；云网关为现金成本权威，Engine 记录任务/成功/token 预算；价格表用于成本与账单，月度对账；不把 token 直接当用户价格。
 
 ### 5.3 多后端预留（DSH 为 v1 默认）
 
@@ -272,7 +272,7 @@ Cloud 网关 ── 记录每次用量、强制预算、返回/查询 usage ─�
 | --- | --- | --- |
 | 账号/认证 | 手机号/SMS（后续微信），18+，设备会话、注销 | 手机号、设备、登录态 |
 | 订阅/支付 | 微信/支付宝、订阅/任务包、发票、退款、自动续费提醒 | 订单、订阅、发票 |
-| 模型网关 | provider Key（KMS）、路由、价格表、限流、预算、用量、审核 | 用量/账单元数据；不存文件 |
+| 模型网关 | provider Key（KMS）、路由、价格表、限流、token 预算、用量、审核 | 用量/账单元数据；不存文件 |
 | 任务令牌 | 按任务签发/撤销短期令牌 | token 元数据（TTL、预算、用途） |
 | 配置/版本 | App 版本、模型 alias、价格表、功能开关 | 配置 |
 | 服务目录 | 可选 CLI 服务的签名元数据（版本、来源、校验、许可证链接、模型通道、适配器参数）；不存二进制、不代理下载 | 元数据 |
@@ -281,7 +281,7 @@ Cloud 网关 ── 记录每次用量、强制预算、返回/查询 usage ─�
 - **不做**：云端执行任务、存用户文件、存聊天/任务内容（除最小合规日志）、多租户任务编排、远程控制手机、镜像或代理第三方 CLI 包。
 - **技术**：Rust/Axum（MVP 一个服务，账号/计费/网关模块化；量大部分再拆网关）；PostgreSQL；Redis（限流、预算计数）；对象存储（发票/静态资源）；KMS/密钥管理；支付 SDK；SMS；部署中国内地（阿里云/腾讯云）；Docker/单区域起步；TLS、WAF、审计、告警。
 - **安全/隐私**：provider Key 只在云端；网关只记录用量元数据；不训练；与模型服务商签“不训练/最小保留”；用户可查/删除账号；日志按适用法规保留；不接境外 SaaS/SDK。
-- **模型网关与成本**：按任务令牌预算硬限制；按模型 alias 路由；价格表版本化；支持任务/用户/模型/缓存/峰谷；账单与用量 API 对账；开发/评测网关同协议。
+- **模型网关与成本**：按任务令牌的 token 预算硬限制；按模型 alias 路由；价格表版本化；支持任务/用户/模型/缓存/峰谷；账单与用量 API 对账；开发/评测网关同协议。
 
 ## 7. 安全与信任边界
 
@@ -365,7 +365,7 @@ sujinn/
 ```
 
 **从 v1 保留**：RPC/事件日志/SQLite、ACP 适配器、DSH launch 插件、MCP、审批策略、settings/audit、部分记忆存储/测试。
-**从 v1 移除/降级**：Web 消费端、配对/多设备认证、项目/Bot/worktree 用户面、多 Bot 团队规划、plan/step 审批默认、六层聊天记忆自动整合、token-only 预算。旧代码可留作 legacy/feature flag，不进入产品路径。
+**从 v1 移除/降级**：Web 消费端、配对/多设备认证、项目/Bot/worktree 用户面、多 Bot 团队规划、plan/step 审批默认、六层聊天记忆自动整合。旧代码可留作 legacy/feature flag，不进入产品路径。任务预算按 2026-12-29 决定统一为总 token。
 **数据迁移**：旧偏好/项目事实 → facts；历史/语义/情景 → 归档或 facts；旧教训 → candidate；旧任务 → 归档；不把旧聊天整合结果直接变成 active 经验。
 **第三方 CLI 边界**：`services/` 和服务目录只放元数据、适配器配置与许可证/ToS 链接；禁止提交第三方 CLI 源码、二进制、压缩包或其 npm 包；CI 检查。开发和兼容性测试可临时安装到 `.gitignore` 目录，测试跑完清理。
 

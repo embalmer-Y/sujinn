@@ -37,7 +37,7 @@ pub struct TaskTokenRecord {
     pub task_id: String,
     pub purpose: String,
     pub models: Vec<String>,
-    pub budget_micros: u64,
+    pub budget_tokens: u64,
     pub issued_at_ms: i64,
     pub expires_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +60,21 @@ impl UsageLedger {
     }
 
     fn from_conn(conn: Connection) -> Result<Self> {
+        // The first experimental token-budget schema used budget_micros. Keep
+        // those local tokens aside instead of silently applying the new schema
+        // to their rows.
+        let columns: Vec<String> = {
+            let mut statement = conn.prepare("PRAGMA table_info(gateway_task_tokens)")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if !columns.is_empty() && !columns.iter().any(|column| column == "budget_tokens") {
+            conn.execute_batch(
+                "ALTER TABLE gateway_task_tokens
+                 RENAME TO gateway_task_tokens_micros_legacy;
+                 DROP INDEX IF EXISTS gateway_task_tokens_task;",
+            )?;
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS gateway_usage (
@@ -82,7 +97,7 @@ impl UsageLedger {
                 task_id TEXT NOT NULL,
                 purpose TEXT NOT NULL,
                 models TEXT NOT NULL,
-                budget_micros INTEGER NOT NULL,
+                budget_tokens INTEGER NOT NULL,
                 issued_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 revoked_at INTEGER
@@ -198,7 +213,7 @@ impl UsageLedger {
             .map_err(|_| anyhow!("usage ledger lock poisoned"))?;
         conn.execute(
             "INSERT INTO gateway_task_tokens (
-                token_hash, token_id, task_id, purpose, models, budget_micros,
+                token_hash, token_id, task_id, purpose, models, budget_tokens,
                 issued_at, expires_at, revoked_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -207,7 +222,7 @@ impl UsageLedger {
                 record.task_id,
                 record.purpose,
                 serde_json::to_string(&record.models)?,
-                to_sql_u64(record.budget_micros),
+                to_sql_u64(record.budget_tokens),
                 record.issued_at_ms,
                 record.expires_at_ms,
                 record.revoked_at_ms,
@@ -222,7 +237,7 @@ impl UsageLedger {
             .lock()
             .map_err(|_| anyhow!("usage ledger lock poisoned"))?;
         let mut statement = conn.prepare(
-            "SELECT token_id, task_id, purpose, models, budget_micros,
+            "SELECT token_id, task_id, purpose, models, budget_tokens,
                     issued_at, expires_at, revoked_at
              FROM gateway_task_tokens WHERE token_hash = ?1",
         )?;
@@ -236,7 +251,7 @@ impl UsageLedger {
             task_id: row.get(1)?,
             purpose: row.get(2)?,
             models: serde_json::from_str(&models)?,
-            budget_micros: from_sql_u64(row.get(4)?),
+            budget_tokens: from_sql_u64(row.get(4)?),
             issued_at_ms: row.get(5)?,
             expires_at_ms: row.get(6)?,
             revoked_at_ms: row.get(7)?,
@@ -264,4 +279,65 @@ fn to_sql_u64(value: u64) -> i64 {
 
 fn from_sql_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_micros_token_table_is_archived_and_new_budget_is_tokens() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE gateway_task_tokens (
+                token_hash TEXT PRIMARY KEY,
+                token_id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                models TEXT NOT NULL,
+                budget_micros INTEGER NOT NULL,
+                issued_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE INDEX gateway_task_tokens_task
+                ON gateway_task_tokens(task_id);
+            "#,
+        )
+        .unwrap();
+        let ledger = UsageLedger::from_conn(conn).unwrap();
+        let record = TaskTokenRecord {
+            token_id: "tok-1".into(),
+            task_id: "task-1".into(),
+            purpose: "task".into(),
+            models: vec!["mock-model".into()],
+            budget_tokens: 123,
+            issued_at_ms: 1,
+            expires_at_ms: 2,
+            revoked_at_ms: None,
+        };
+        ledger.insert_task_token("hash-1", &record).unwrap();
+        assert_eq!(ledger.task_token("hash-1").unwrap(), Some(record));
+
+        let conn = ledger.conn.lock().unwrap();
+        let legacy: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'gateway_task_tokens_micros_legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, 1);
+        let new_column: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('gateway_task_tokens')
+                 WHERE name = 'budget_tokens'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_column, 1);
+    }
 }
