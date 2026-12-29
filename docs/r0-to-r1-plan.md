@@ -61,8 +61,8 @@ platform-tools 37.0.3、platforms android-36 与 android-37.2、build-tools
 `linux_arm64` aapt2 成功生成 `app-debug.apk`（约 32MB，包名
 `com.sujinn.app`，v2 debug 签名已用 `apksigner` 验证）。本机官方 SDK 的
 `adb`/build-tools `aapt2`/新的 `android` CLI 是 x86_64，不能直接执行；
-`sdkmanager` 通过 Java `SdkManagerCli` 包装可用。真机安装/运行还需 ARM64
-`adb` 或外部设备。App 目前只是工具链烟测，尚无 tawcroot、ACP/IPC、
+`sdkmanager` 通过 Java `SdkManagerCli` 包装可用。APK 已由用户在真机手动安装并
+启动成功；自动化安装/调试仍需 ARM64 `adb`。App 目前只是工具链烟测，尚无 tawcroot、ACP/IPC、
 SAF/FGS、Keystore 或业务界面。
 
 ## 0. 当前判断
@@ -162,8 +162,9 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 
 仍缺：
 
-- ARM64 `adb` 或外部真机；当前 SDK 的 `adb` 与 build-tools 原生二进制是
-  x86_64（Gradle 构建使用的 AGP arm64 aapt2 不受影响）。
+- ARM64 `adb`（自动化安装/调试）；当前 SDK 的 `adb` 与 build-tools 原生二进制
+  是 x86_64（Gradle 构建使用的 AGP arm64 aapt2 不受影响）。最小 App 已由用户
+  手动安装并启动。
 - `tawcroot` rootfs/启动包；真机冷启动、FGS、SAF、Keystore 等验证尚未做。
 - 产品化决定：tawc GPL-3.0 与客户端/引擎许可证（倾向 AGPL-3.0、云端闭源），
   以及云账号/模型网关控制面。这两项阻塞产品化，不阻塞引擎级验证。

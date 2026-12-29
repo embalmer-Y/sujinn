@@ -32,7 +32,7 @@ apps/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 本机已验证 APK 生成、包名 `com.sujinn.app`、minSdk 29、targetSdk 36 和 v2 debug
-签名。真机安装/运行尚未验证。
+签名。用户已在真机手动安装并启动成功（2026-12-29）；尚未接入业务功能。
 
 ## aarch64 环境注意事项
 
