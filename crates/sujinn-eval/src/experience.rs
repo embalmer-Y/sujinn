@@ -209,6 +209,7 @@ mod tests {
             acceptance_script: None,
             acceptance_params: serde_json::Value::Null,
             budget_micros: 100,
+            budget_tokens: None,
             base_budget_micros: None,
             kind: crate::TaskKind::Main,
         }

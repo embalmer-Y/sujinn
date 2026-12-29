@@ -1,0 +1,99 @@
+{
+  "generated_at": "2026-12-29T06:08:27.583695+00:00",
+  "rule": "unified B_tokens = nearest-rank P90 of all A-arm dev run tokens.total * 1.5",
+  "metric": "tokens.total (input_uncached+cache_read+cache_write+output_text+reasoning)",
+  "source_runs": "eval/runs/deepseek-pilot/dev-A-calibration/runs.jsonl",
+  "source_dev_suite": "eval/suites/dev-20.json",
+  "arm": "no_memory",
+  "runs": 20,
+  "total_tokens": 384411,
+  "mean_tokens": 19220.55,
+  "p90_tokens": 26870,
+  "budget_tokens": 40305,
+  "cache_hit_rate": 0.9434315000053721,
+  "meta": {
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "provider": "shengsuanyun",
+    "suite": "dev-20",
+    "suite_version": "dev-2026-12-28",
+    "k": 1
+  },
+  "families": {
+    "file_convert": {
+      "runs": 4,
+      "min_tokens": 15389,
+      "max_tokens": 35110,
+      "mean_tokens": 22810.25,
+      "p90_tokens": 35110,
+      "total_tokens": 91241,
+      "cache_hit_rate": 0.9347494836168267,
+      "task_tokens": {
+        "dev-20@dev-2026-12-28:dev-fc01-merge:A:0": 15389,
+        "dev-20@dev-2026-12-28:dev-fc02-docx-md:A:0": 35110,
+        "dev-20@dev-2026-12-28:dev-fc03-xlsx-csv:A:0": 20039,
+        "dev-20@dev-2026-12-28:dev-fc04-pdf-docx:A:0": 20703
+      }
+    },
+    "receipt_archive": {
+      "runs": 4,
+      "min_tokens": 20442,
+      "max_tokens": 27689,
+      "mean_tokens": 24156.25,
+      "p90_tokens": 27689,
+      "total_tokens": 96625,
+      "cache_hit_rate": 0.9347688137926584,
+      "task_tokens": {
+        "dev-20@dev-2026-12-28:dev-rc01-manifest:A:0": 26870,
+        "dev-20@dev-2026-12-28:dev-rc02-duplicates:A:0": 21624,
+        "dev-20@dev-2026-12-28:dev-rc03-month:A:0": 27689,
+        "dev-20@dev-2026-12-28:dev-rc04-merge:A:0": 20442
+      }
+    },
+    "research_draft": {
+      "runs": 4,
+      "min_tokens": 11894,
+      "max_tokens": 19450,
+      "mean_tokens": 15755.25,
+      "p90_tokens": 19450,
+      "total_tokens": 63021,
+      "cache_hit_rate": 0.9528742934401929,
+      "task_tokens": {
+        "dev-20@dev-2026-12-28:dev-rs01-summarize-two:A:0": 11894,
+        "dev-20@dev-2026-12-28:dev-rs02-pdf-question:A:0": 15715,
+        "dev-20@dev-2026-12-28:dev-rs03-actions:A:0": 15962,
+        "dev-20@dev-2026-12-28:dev-rs04-docx-brief:A:0": 19450
+      }
+    },
+    "scheduled_followup": {
+      "runs": 4,
+      "min_tokens": 16285,
+      "max_tokens": 20210,
+      "mean_tokens": 17311.5,
+      "p90_tokens": 20210,
+      "total_tokens": 69246,
+      "cache_hit_rate": 0.9509062430073842,
+      "task_tokens": {
+        "dev-20@dev-2026-12-28:dev-sf01-overdue:A:0": 16298,
+        "dev-20@dev-2026-12-28:dev-sf02-followups:A:0": 16285,
+        "dev-20@dev-2026-12-28:dev-sf03-weekly:A:0": 20210,
+        "dev-20@dev-2026-12-28:dev-sf04-unpaid:A:0": 16453
+      }
+    },
+    "spreadsheet_cleanup": {
+      "runs": 4,
+      "min_tokens": 15660,
+      "max_tokens": 16722,
+      "mean_tokens": 16069.5,
+      "p90_tokens": 16722,
+      "total_tokens": 64278,
+      "cache_hit_rate": 0.9513596815102578,
+      "task_tokens": {
+        "dev-20@dev-2026-12-28:dev-sp01-dedupe-clean:A:0": 16722,
+        "dev-20@dev-2026-12-28:dev-sp02-totals:A:0": 15660,
+        "dev-20@dev-2026-12-28:dev-sp03-filter:A:0": 15890,
+        "dev-20@dev-2026-12-28:dev-sp04-rank:A:0": 16006
+      }
+    }
+  },
+  "note": "Token budget is the primary budget. cache_hit_rate is reported as a separate diagnostic and is not a budget limit. Money/price fields are not used for this calibration; they remain a secondary cost record. The A calibration runs used provisional task budgets and their measured token usage is independent of them."
+}

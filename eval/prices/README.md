@@ -3,6 +3,12 @@
 `run` writes `amount_micros` using a `PriceTable` JSON file. It refuses to start
 if the table has no entry for the selected `--provider` / `--model`.
 
+> 2026-12-29 update: R0.1's primary budget is total tokens
+> (`budget_tokens`); cache hit rate is reported separately. Price/cost is a
+> secondary diagnostic, and peak/off-peak money-budget calibration is no longer
+> required. The dual-budget fields below remain supported for R0 compatibility
+> and cost reporting but are not the R0.1 decision metric.
+
 `dev-zero.json` is **mock/smoke only** with all zero prices. Do not use it for
 cost or CPS conclusions. For a real R0 run, freeze a real price table with:
 

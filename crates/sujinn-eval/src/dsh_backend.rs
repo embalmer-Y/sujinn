@@ -543,13 +543,18 @@ impl EvalBackend for DshEvalBackend {
             if accepted {
                 break;
             }
-            // 已经触到任务预算后不再开新会话；单次尝试本身可能略微越过预算。
-            if cost_micros >= request.task.budget_micros {
+            // 已经触到主预算后不再开新会话；单次尝试本身可能略微越过预算。
+            // 声明了 token 预算时，token 总量是主预算；否则兼容旧的价格预算。
+            let budget_exhausted = match request.task.budget_tokens {
+                Some(token_budget) => tokens.total >= token_budget,
+                None => cost_micros >= request.task.budget_micros,
+            };
+            if budget_exhausted {
                 break;
             }
         }
 
-        // 指标定义：触顶且未验收。
+        // 旧的价格预算耗尽标记；token 预算耗尽由 runner 单独计算。
         let budget_exhausted = !accepted && cost_micros >= request.task.budget_micros;
         Ok(RunOutput {
             outcome: if accepted {
@@ -923,6 +928,7 @@ mod tests {
             acceptance_script: None,
             acceptance_params: serde_json::Value::Null,
             budget_micros: 10_000_000,
+            budget_tokens: None,
             base_budget_micros: None,
             kind: crate::TaskKind::Main,
         }
@@ -1081,6 +1087,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_arm_uses_total_token_budget_when_declared() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let app = axum::Router::new().route(
+            "/v1/usage",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "reasoning_tokens": 0
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (_dir, _adapter, backend) = scripted_backend(vec![FakeOutcome::Final("nope"); 4]);
+        let backend = backend
+            .with_gateway(format!("http://{address}"))
+            .with_price(PriceConfig {
+                provider: "sujinn-gateway".into(),
+                model: "sujinn-dev".into(),
+                table: price_table(),
+            });
+        let mut request = scripted_request(Arm::EqualBudgetRetry);
+        request.task.budget_micros = 1_000_000;
+        request.task.budget_tokens = Some(1_500);
+        let output = backend.run(request).await.unwrap();
+        assert_eq!(output.outcome, TaskOutcomeKind::Failed);
+        assert_eq!(output.attempts, 2);
+        assert_eq!(output.tokens.total, 2_200);
+        assert!(!output.budget_exhausted);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn prices_each_gateway_call_at_its_own_timestamp() {
         use axum::routing::get;
         use tokio::net::TcpListener;
@@ -1225,6 +1272,7 @@ mod tests {
                 acceptance_script: None,
                 acceptance_params: serde_json::Value::Null,
                 budget_micros: 10_000_000,
+                budget_tokens: None,
                 base_budget_micros: None,
                 kind: crate::TaskKind::Main,
             },
@@ -1325,6 +1373,7 @@ mod tests {
                 acceptance_script: None,
                 acceptance_params: serde_json::Value::Null,
                 budget_micros: 10_000_000,
+                budget_tokens: None,
                 base_budget_micros: None,
                 kind: crate::TaskKind::Main,
             },
@@ -1472,6 +1521,7 @@ print(json.dumps({"accepted": accepted, "success_basis": "test", "failure_class"
             acceptance_script: Some("check.py".into()),
             acceptance_params: serde_json::json!({"need": "yes"}),
             budget_micros: 100,
+            budget_tokens: None,
             base_budget_micros: None,
             kind: crate::TaskKind::Main,
         };

@@ -107,12 +107,17 @@ impl<B: EvalBackend> EvalRunner<B> {
         let arm = request.arm;
         let repeat_index = request.repeat_index;
         let budget_micros = request.task.budget_micros;
+        let token_budget = request.task.budget_tokens;
         let base_budget_micros = request.task.base_budget_micros;
+        let task_token_budget = token_budget;
         let output = self
             .backend
             .run(request)
             .await
             .with_context(|| format!("backend failed for run {run_id}"))?;
+        let token_budget_exhausted = task_token_budget.is_some_and(|budget| {
+            output.outcome != TaskOutcomeKind::Accepted && output.tokens.total >= budget
+        });
         Ok(EvalRun {
             run_id,
             task_id,
@@ -123,6 +128,7 @@ impl<B: EvalBackend> EvalRunner<B> {
             success_basis: output.success_basis,
             cost_micros: output.cost_micros,
             budget_micros,
+            token_budget,
             base_budget_micros,
             base_cost_micros: output.base_cost_micros,
             base_cost_components: output.base_cost_components,
@@ -131,6 +137,7 @@ impl<B: EvalBackend> EvalRunner<B> {
             wall_ms: output.wall_ms,
             human_min: output.human_min,
             budget_exhausted: output.budget_exhausted,
+            token_budget_exhausted,
             attempts: output.attempts,
             failure_class: output.failure_class,
         })
@@ -186,6 +193,7 @@ mod tests {
                 "title": "runner task",
                 "prompt": "do it",
                 "budget_micros": 500,
+                "budget_tokens": 1000,
                 "base_budget_micros": 400
             }]
         }))
@@ -210,6 +218,7 @@ mod tests {
         let runs = runner.run_suite(&suite()).await.unwrap();
         assert_eq!(runs.len(), 4);
         assert_eq!(runs[0].budget_micros, 500);
+        assert_eq!(runs[0].token_budget, Some(1000));
         assert_eq!(runs[0].base_budget_micros, Some(400));
         assert_eq!(runs[0].task_id, "task-1");
         assert_eq!(runs[0].outcome, TaskOutcomeKind::Accepted);

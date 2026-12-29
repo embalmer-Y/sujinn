@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use sujinn_core::cost::CostComponents;
+use sujinn_core::cost::{CostComponents, TokenUsage};
 
 use crate::{Arm, EvalRun, EvalSuite, TaskKind};
 
@@ -64,6 +64,36 @@ pub struct ArmMetrics {
     /// 模型成本分项合计（micros）。
     #[serde(default)]
     pub total_cost_components: CostComponents,
+    /// 所有 run 的总 token（含缓存读和推理 token）。
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_tokens: Option<u64>,
+    /// 按 input_uncached/cache_read/cache_write/output/reasoning 汇总的 token 桶。
+    #[serde(default)]
+    pub total_token_usage: TokenUsage,
+    /// 总 token 预算下的成功 run 数；未设置 token 预算时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successes_at_token_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_at_token_budget: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_at_token_budget_ci95: Option<[f64; 2]>,
+    /// 全部 token ÷ token 预算内成功 run 数；零成功为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_success_at_token_budget: Option<f64>,
+    /// 未验收且 token 达到预算的 run 比例；未设置 token 预算时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_exhausted_rate: Option<f64>,
+    /// token 预算曲线（0.5B/0.75B/B/1.25B）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_curve: Option<BTreeMap<String, f64>>,
 }
 
 impl ArmMetrics {
@@ -94,11 +124,20 @@ impl ArmMetrics {
             .map(|run| run.cost_micros)
             .fold(0u64, u64::saturating_add);
         let mut total_cost_components = CostComponents::default();
+        let mut total_token_usage = TokenUsage::default();
         for run in &arm_runs {
             add_cost_components(&mut total_cost_components, &run.cost_components);
+            add_token_usage(&mut total_token_usage, &run.tokens);
         }
         let costs: Vec<u64> = arm_runs.iter().map(|run| run.cost_micros).collect();
-        let budget_exhausted = arm_runs.iter().filter(|run| run.budget_exhausted).count();
+        let token_totals: Vec<u64> = arm_runs.iter().map(|run| run.tokens.total).collect();
+        let total_tokens = token_totals.iter().copied().fold(0u64, u64::saturating_add);
+        let token_budget_present =
+            run_count > 0 && arm_runs.iter().all(|run| run.token_budget.is_some());
+        let budget_exhausted = arm_runs
+            .iter()
+            .filter(|run| !run.accepted() && run.cost_micros >= run.budget_micros)
+            .count();
         let failures = arm_runs
             .iter()
             .filter_map(|run| run.failure_class.as_deref())
@@ -142,9 +181,15 @@ impl ArmMetrics {
                     .iter()
                     .map(|run| run.cost_micros)
                     .fold(0u64, u64::saturating_add),
+                token_successes: group
+                    .iter()
+                    .filter(|run| run.success_at_token_budget() == Some(true))
+                    .count(),
+                token_budget_available: token_budget_present,
             })
             .collect();
-        let (success_at_budget_ci95, cps_at_budget_ci95_micros) = bootstrap_arm_ci(&clusters);
+        let (success_at_budget_ci95, cps_at_budget_ci95_micros, success_at_token_budget_ci95) =
+            bootstrap_arm_ci(&clusters);
 
         let budget_curve = [
             ("0.5B", 0.5_f64),
@@ -176,6 +221,39 @@ impl ArmMetrics {
                     + u128::from(run.tokens.cache_write)
             })
             .sum::<u128>();
+
+        let successes_at_token_budget = token_budget_present.then(|| {
+            arm_runs
+                .iter()
+                .filter(|run| run.success_at_token_budget() == Some(true))
+                .count()
+        });
+        let token_budget_exhausted_count = arm_runs
+            .iter()
+            .filter(|run| run.token_budget_exhausted)
+            .count();
+        let token_budget_curve = token_budget_present.then(|| {
+            [
+                ("0.5B", 0.5_f64),
+                ("0.75B", 0.75),
+                ("B", 1.0),
+                ("1.25B", 1.25),
+            ]
+            .into_iter()
+            .map(|(label, scale)| {
+                let successes = arm_runs
+                    .iter()
+                    .filter(|run| {
+                        run.accepted()
+                            && run.token_budget.is_some_and(|budget| {
+                                run.tokens.total as f64 <= budget as f64 * scale
+                            })
+                    })
+                    .count();
+                (label.to_string(), ratio(successes, run_count))
+            })
+            .collect()
+        });
 
         Self {
             arm,
@@ -215,8 +293,37 @@ impl ArmMetrics {
             cps_at_budget_ci95_micros,
             budget_curve,
             total_cost_components,
+            total_tokens,
+            mean_tokens: mean(token_totals.iter().map(|total| *total as f64), run_count),
+            p50_tokens: percentile(&token_totals, 0.5),
+            p90_tokens: percentile(&token_totals, 0.9),
+            p99_tokens: percentile(&token_totals, 0.99),
+            total_token_usage,
+            successes_at_token_budget,
+            success_at_token_budget: successes_at_token_budget
+                .map(|successes| ratio(successes, run_count)),
+            success_at_token_budget_ci95,
+            tokens_per_success_at_token_budget: successes_at_token_budget
+                .and_then(|successes| ratio_f64(total_tokens, successes)),
+            token_budget_exhausted_rate: token_budget_present
+                .then(|| ratio(token_budget_exhausted_count, run_count)),
+            token_budget_curve,
         }
     }
+}
+
+fn add_token_usage(total: &mut TokenUsage, usage: &TokenUsage) {
+    total.input_uncached = total.input_uncached.saturating_add(usage.input_uncached);
+    total.cache_read = total.cache_read.saturating_add(usage.cache_read);
+    total.cache_write = total.cache_write.saturating_add(usage.cache_write);
+    total.output_text = total.output_text.saturating_add(usage.output_text);
+    total.reasoning = total.reasoning.saturating_add(usage.reasoning);
+    total.total = total
+        .input_uncached
+        .saturating_add(total.cache_read)
+        .saturating_add(total.cache_write)
+        .saturating_add(total.output_text)
+        .saturating_add(total.reasoning);
 }
 
 fn add_cost_components(total: &mut CostComponents, components: &CostComponents) {
@@ -236,6 +343,8 @@ struct TaskCluster {
     runs: usize,
     successes: usize,
     cost_micros: u64,
+    token_successes: usize,
+    token_budget_available: bool,
 }
 
 struct SplitMix64 {
@@ -264,26 +373,37 @@ impl SplitMix64 {
     }
 }
 
-fn bootstrap_arm_ci(clusters: &[TaskCluster]) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+type BootstrapCis = (Option<[f64; 2]>, Option<[f64; 2]>, Option<[f64; 2]>);
+
+fn bootstrap_arm_ci(clusters: &[TaskCluster]) -> BootstrapCis {
     if clusters.is_empty() {
-        return (None, None);
+        return (None, None, None);
     }
+    let token_budget_available = clusters
+        .iter()
+        .all(|cluster| cluster.token_budget_available);
     let mut rng = SplitMix64::new(BOOTSTRAP_SEED);
     let mut success_samples = Vec::with_capacity(BOOTSTRAP_REPETITIONS as usize);
     let mut cps_samples = Vec::with_capacity(BOOTSTRAP_REPETITIONS as usize);
+    let mut token_success_samples = Vec::with_capacity(BOOTSTRAP_REPETITIONS as usize);
     let mut all_cps_defined = true;
     for _ in 0..BOOTSTRAP_REPETITIONS {
         let mut runs = 0usize;
         let mut successes = 0usize;
+        let mut token_successes = 0usize;
         let mut cost = 0u64;
         for _ in 0..clusters.len() {
             let cluster = clusters[rng.index(clusters.len())];
             runs += cluster.runs;
             successes += cluster.successes;
+            token_successes += cluster.token_successes;
             cost = cost.saturating_add(cluster.cost_micros);
         }
         if runs > 0 {
             success_samples.push(successes as f64 / runs as f64);
+            if token_budget_available {
+                token_success_samples.push(token_successes as f64 / runs as f64);
+            }
         }
         if successes > 0 {
             cps_samples.push(cost as f64 / successes as f64);
@@ -301,7 +421,14 @@ fn bootstrap_arm_ci(clusters: &[TaskCluster]) -> (Option<[f64; 2]>, Option<[f64;
                 .map(|(low, high)| [low, high])
         })
         .flatten();
-    (success_ci, cps_ci)
+    let token_success_ci = token_budget_available
+        .then(|| {
+            percentile_f64(&mut token_success_samples, 0.025)
+                .zip(percentile_f64(&mut token_success_samples, 0.975))
+                .map(|(low, high)| [low, high])
+        })
+        .flatten();
+    (success_ci, cps_ci, token_success_ci)
 }
 
 fn ratio(numerator: usize, denominator: usize) -> f64 {
@@ -373,6 +500,16 @@ pub struct EvalReport {
     pub comparisons: Vec<PairedComparison>,
     pub main_comparisons: Vec<PairedComparison>,
     pub boundary_comparisons: Vec<PairedComparison>,
+    /// `tokens` when every run has a token budget, otherwise `micros`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_budget_unit: Option<String>,
+    /// Paired success@B comparisons using the token budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_comparisons: Vec<PairedComparison>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub main_token_comparisons: Vec<PairedComparison>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_token_comparisons: Vec<PairedComparison>,
     pub bootstrap_repetitions: u32,
     pub bootstrap_seed: u64,
     /// 本报告使用的价格场景；旧报告没有该字段。
@@ -387,7 +524,12 @@ pub struct EvalReport {
 /// 校验 suite 与 runs 的归属关系，然后按 suite.arms 计算各臂指标。
 pub fn evaluate(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
     let mut report = evaluate_core(suite, runs, ACTUAL_TIME_SCENARIO)?;
-    if !runs.is_empty() && runs.iter().all(|run| run.base_cost_micros.is_some()) {
+    // token 预算为主时不生成价格场景的嵌套报告，避免把已降级的价格预算
+    // 再当成第二条主口径；需要时仍可在无 token 预算的 R0 兼容 suite 上生成。
+    if !runs.is_empty()
+        && runs.iter().all(|run| run.token_budget.is_none())
+        && runs.iter().all(|run| run.base_cost_micros.is_some())
+    {
         let base_runs: Vec<EvalRun> = runs
             .iter()
             .map(|run| {
@@ -457,6 +599,13 @@ fn evaluate_core(
             .map(|arm| ArmMetrics::from_runs(*arm, selected, suite.k))
             .collect()
     };
+    let token_budget_available =
+        !runs.is_empty() && runs.iter().all(|run| run.token_budget.is_some());
+    let primary_budget_unit = if token_budget_available {
+        "tokens"
+    } else {
+        "micros"
+    };
     Ok(EvalReport {
         suite: suite.name.clone(),
         suite_version: suite.version.clone(),
@@ -468,6 +617,22 @@ fn evaluate_core(
         comparisons: comparisons(suite, runs),
         main_comparisons: comparisons(suite, &main_runs),
         boundary_comparisons: comparisons(suite, &boundary_runs),
+        primary_budget_unit: Some(primary_budget_unit.to_string()),
+        token_comparisons: if token_budget_available {
+            token_comparisons(suite, runs)
+        } else {
+            Vec::new()
+        },
+        main_token_comparisons: if token_budget_available {
+            token_comparisons(suite, &main_runs)
+        } else {
+            Vec::new()
+        },
+        boundary_token_comparisons: if token_budget_available {
+            token_comparisons(suite, &boundary_runs)
+        } else {
+            Vec::new()
+        },
         bootstrap_repetitions: BOOTSTRAP_REPETITIONS,
         bootstrap_seed: BOOTSTRAP_SEED,
         pricing_scenario: Some(pricing_scenario.to_string()),
@@ -496,12 +661,67 @@ fn task_success_rates(runs: &[EvalRun], arm: Arm) -> BTreeMap<String, f64> {
         .collect()
 }
 
-fn comparisons(suite: &EvalSuite, runs: &[EvalRun]) -> Vec<PairedComparison> {
-    let rates: Vec<(Arm, BTreeMap<String, f64>)> = suite
+fn task_token_success_rates(runs: &[EvalRun], arm: Arm) -> BTreeMap<String, f64> {
+    let mut sums: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for run in runs
+        .iter()
+        .filter(|run| run.arm == arm && run.token_budget.is_some())
+    {
+        let entry = sums.entry(run.task_id.clone()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += usize::from(run.success_at_token_budget() == Some(true));
+    }
+    sums.into_iter()
+        .map(|(task, (runs, successes))| {
+            (
+                task,
+                if runs == 0 {
+                    0.0
+                } else {
+                    successes as f64 / runs as f64
+                },
+            )
+        })
+        .collect()
+}
+
+fn success_rates_by_arm(
+    suite: &EvalSuite,
+    runs: &[EvalRun],
+    token_budget: bool,
+) -> Vec<(Arm, BTreeMap<String, f64>)> {
+    suite
         .arms
         .iter()
-        .map(|arm| (*arm, task_success_rates(runs, *arm)))
-        .collect();
+        .map(|arm| {
+            let rates = if token_budget {
+                task_token_success_rates(runs, *arm)
+            } else {
+                task_success_rates(runs, *arm)
+            };
+            (*arm, rates)
+        })
+        .collect()
+}
+
+fn comparisons(suite: &EvalSuite, runs: &[EvalRun]) -> Vec<PairedComparison> {
+    comparisons_from_rates(
+        success_rates_by_arm(suite, runs, false),
+        "success_at_budget",
+    )
+}
+
+fn token_comparisons(suite: &EvalSuite, runs: &[EvalRun]) -> Vec<PairedComparison> {
+    comparisons_from_rates(
+        success_rates_by_arm(suite, runs, true),
+        "success_at_token_budget",
+    )
+}
+
+fn comparisons_from_rates(
+    rates: Vec<(Arm, BTreeMap<String, f64>)>,
+    metric: &str,
+) -> Vec<PairedComparison> {
     let mut output = Vec::new();
     for left_index in 0..rates.len() {
         for right_index in left_index + 1..rates.len() {
@@ -556,7 +776,7 @@ fn comparisons(suite: &EvalSuite, runs: &[EvalRun]) -> Vec<PairedComparison> {
             output.push(PairedComparison {
                 left: *left_arm,
                 right: *right_arm,
-                metric: "success_at_budget".into(),
+                metric: metric.into(),
                 tasks: task_count,
                 left_mean,
                 right_mean,
@@ -590,6 +810,7 @@ mod tests {
             success_basis: accepted.then(|| "test".to_string()),
             cost_micros: cost,
             budget_micros: 500,
+            token_budget: None,
             base_budget_micros: None,
             base_cost_micros: None,
             base_cost_components: None,
@@ -598,6 +819,7 @@ mod tests {
             wall_ms: 1_000,
             human_min: 0.0,
             budget_exhausted: false,
+            token_budget_exhausted: false,
             attempts: 1,
             failure_class: (!accepted).then(|| "test_failed".to_string()),
         }
@@ -643,6 +865,84 @@ mod tests {
         assert_eq!(metrics.budget_curve.get("1.25B"), Some(&0.75));
         let ci = metrics.success_at_budget_ci95.unwrap();
         assert!(ci[0] <= 0.5 && 0.5 <= ci[1], "{ci:?}");
+    }
+
+    #[test]
+    fn token_budget_metrics_and_cache_hit_are_reported() {
+        let suite: EvalSuite = serde_json::from_value(json!({
+            "name": "tokens",
+            "version": "1",
+            "k": 2,
+            "arms": ["no_memory", "experience"],
+            "tasks": [{
+                "id": "t1",
+                "family": "f",
+                "title": "1",
+                "prompt": "1",
+                "budget_micros": 500,
+                "budget_tokens": 150
+            }]
+        }))
+        .unwrap();
+        let mut a0 = run("t1", Arm::NoMemory, 0, true, 100);
+        a0.token_budget = Some(150);
+        a0.tokens = TokenUsage::new(20, 80, 0, 10, 0);
+        let mut a1 = run("t1", Arm::NoMemory, 1, false, 100);
+        a1.token_budget = Some(150);
+        a1.token_budget_exhausted = true;
+        a1.tokens = TokenUsage::new(20, 150, 0, 20, 10);
+        let mut b0 = run("t1", Arm::Experience, 0, true, 100);
+        b0.token_budget = Some(150);
+        b0.tokens = TokenUsage::new(10, 50, 0, 5, 0);
+        let mut b1 = run("t1", Arm::Experience, 1, true, 100);
+        b1.token_budget = Some(150);
+        b1.tokens = TokenUsage::new(10, 30, 0, 5, 0);
+        let runs = vec![a0, a1, b0, b1];
+
+        let report = evaluate(&suite, &runs).unwrap();
+        assert_eq!(report.primary_budget_unit.as_deref(), Some("tokens"));
+        let no_memory = report
+            .all_arms
+            .iter()
+            .find(|arm| arm.arm == Arm::NoMemory)
+            .unwrap();
+        assert_eq!(no_memory.successes_at_token_budget, Some(1));
+        assert_eq!(no_memory.success_at_token_budget, Some(0.5));
+        assert_eq!(no_memory.total_tokens, 310);
+        assert_eq!(no_memory.tokens_per_success_at_token_budget, Some(310.0));
+        assert_eq!(no_memory.token_budget_exhausted_rate, Some(0.5));
+        assert_eq!(
+            no_memory.token_budget_curve.as_ref().unwrap().get("0.5B"),
+            Some(&0.0)
+        );
+        assert_eq!(
+            no_memory.token_budget_curve.as_ref().unwrap().get("B"),
+            Some(&0.5)
+        );
+        assert_eq!(no_memory.total_token_usage.cache_read, 230);
+        assert_eq!(no_memory.total_tokens, no_memory.total_token_usage.total);
+        let cache_hit = no_memory.cache_hit_rate.unwrap();
+        assert!((cache_hit - 230.0 / 270.0).abs() < 1e-12);
+        assert!(no_memory.success_at_token_budget_ci95.is_some());
+
+        let experience = report
+            .all_arms
+            .iter()
+            .find(|arm| arm.arm == Arm::Experience)
+            .unwrap();
+        assert_eq!(experience.successes_at_token_budget, Some(2));
+        assert_eq!(experience.success_at_token_budget, Some(1.0));
+        assert_eq!(experience.total_tokens, 110);
+
+        let comparison = report
+            .token_comparisons
+            .iter()
+            .find(|comparison| {
+                comparison.left == Arm::NoMemory && comparison.right == Arm::Experience
+            })
+            .unwrap();
+        assert_eq!(comparison.metric, "success_at_token_budget");
+        assert_eq!(comparison.difference, Some(-0.5));
     }
 
     #[test]

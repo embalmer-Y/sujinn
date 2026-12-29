@@ -1,7 +1,8 @@
 # sujinn R0 / R0.1 评测集
 
 - `suites/r0-main.json`：40 个主任务（文件转换、表格整理、票据归档、资料调研、定时摘要/跟进各 8 个）+ 8 个边界任务；K=8、四臂，共 1536 次计划运行。
-- `suites/r0.1-candidate.json`：从 R0 pilot 派生的候选修订（同 40+8 任务与夹具，修验收/prompt，并声明双预算）；不是独立 holdout。
+- `suites/r0.1-candidate.json`：从 R0 pilot 派生的审计修订候选（修验收/prompt，并声明价格双预算）；不是独立 holdout，价格预算方案已降级为历史/诊断。
+- `suites/r0.1-token-candidate.json`：当前 R0.1 候选；同 40+8 任务与夹具，以 `budget_tokens`（总 token）为主预算，缓存命中率单列；不是独立 holdout。
 - `fixtures/<task-id>/`：合成夹具，不含真实客户数据。
 - `suites/dev-20.json`：20 个开发/调参任务（5 族各 4 个，K=1）；与 40+8 测试集实例隔离，不能进入最终测试报告。
 - `dev_fixtures/<task-id>/`：开发任务夹具。
@@ -9,16 +10,18 @@
 - `build_r0.py`：重建夹具和 `r0-main.json` 的生成脚本。
 - `build_dev.py`：重建开发夹具和 `dev-20.json` 的生成脚本。
 - `build_r01_suite.py`：从冻结 `r0-main.json` 生成 R0.1 候选 suite（不改旧 suite/夹具）。
+- `build_r01_token_suite.py`：从审计修订候选生成当前 token 预算候选。
+- `calibrate_token_budget.py`：用 dev-20 A 臂总 token P90×1.5 校准 `budget_tokens`，并报告缓存命中率。
 - `task-audit-2026-12-28.md`：R0 任务/验收审计与下一版修复项。
 
-预算已用 20 个开发任务的真实 A 臂运行校准：全局统一
+价格预算已用 20 个开发任务的真实 A 臂运行校准：全局统一
 `B = nearest-rank P90 × 1.5 = 9200 micros (CNY 0.0092)`，写入 `dev-20.json`
 和 `r0-main.json` 的全部任务（含边界任务），四臂共用同一 B。证据见
 `calibrations/2026-12-28-deepseek-v4.1-flash-1214.json`。旧的任务族临时预算
-已作废。正式实验仍需冻结模型、价格表、工具和 harness 版本。
-R0.1 候选增加独立的固定基础价预算，当前校准文件为
-`calibrations/r0.1-candidate-2026-12-29-deepseek-v4.1-flash-1214.json`；
-其实际时段预算尚未覆盖峰时，正式运行前需重校准（见 `docs/r0.1-protocol.md`）。
+已作废。2026-12-29 起 R0.1 的**主预算改为总 token**：dev-20 A 臂
+`tokens.total` 的 P90 为 26870，`B_tokens = 40305`；缓存命中率作为独立
+诊断。证据见 `calibrations/r0.1-token-2026-12-29-deepseek-v4.1-flash-1214.json`。
+价格/成本仅作参考记录，不再做峰谷覆盖校准；详见 `docs/r0.1-protocol.md`。
 
 本地自检（不调用模型）：
 
@@ -28,14 +31,18 @@ python3 eval/test_acceptance.py
 cargo run -p sujinn-eval -- validate eval/suites/r0-main.json
 ```
 
-R0.1 候选自检（先在已有校准报告上生成候选，不调用模型）：
+R0.1 token 候选自检（不调用模型）：
 
 ```bash
-python3 eval/build_r01_suite.py
-python3 eval/test_acceptance.py eval/suites/r0.1-candidate.json eval/fixtures
+python3 eval/calibrate_token_budget.py \
+  --dev-suite eval/suites/dev-20.json \
+  --dev-runs eval/runs/deepseek-pilot/dev-A-calibration/runs.jsonl \
+  --report eval/calibrations/r0.1-token-2026-12-29-deepseek-v4.1-flash-1214.json
+python3 eval/build_r01_token_suite.py
+python3 eval/test_acceptance.py eval/suites/r0.1-token-candidate.json eval/fixtures
 python3 eval/test_r01_fixes.py
 python3 eval/test_normalizers.py
-cargo run -p sujinn-eval -- validate eval/suites/r0.1-candidate.json
+cargo run -p sujinn-eval -- validate eval/suites/r0.1-token-candidate.json
 ```
 
 开发任务自检：
@@ -172,37 +179,33 @@ smoke 子集示例：
 
 - **A**：不注入经验，1 次 worker 会话。
 - **B**：冻结经验库中同任务族的 top-2 卡片注入任务提示开头；`--experience` 未提供时 `run` 会直接拒绝包含 B/D 的运行。
-- **C**：无经验；最多 4 次新会话，复用同一任务工作区和同一任务预算；成功即停，累计成本达到预算后不再开新会话。每次尝试有独立的 `SUJINN_TASK_TOKEN`，成本按各次网关用量求和。
+- **C**：无经验；最多 4 次新会话，复用同一任务工作区和同一任务预算；成功即停。声明 `budget_tokens` 时按累计总 token 判断预算，旧 suite 才沿用价格预算。每次尝试有独立的 `SUJINN_TASK_TOKEN`，用量按各次网关调用求和。
 - **D**：同任务族且任务提示命中卡片触发词时才注入；当前是单轮 Worker 下的相关性门控近似，不是多轮/阶段切换门控。
 
 每次 run 的 `attempts` 记录实际 worker 会话数；报告给出 `worker_attempts` 和 `retry_rate`。经验库格式见 `eval/experience/smoke-synthetic.json`。该文件是**仅用于管道测试的合成卡**。真实开发运行已构建并冻结 `experience/r0-frozen-deepseek-v4.1-flash-1214-2026-12-28.json`：真实模型 B 臂 20/20 accepted 且都在统一预算内，5 张卡各至少 4 次 verified success；运行证据见 `calibrations/experience-freeze-2026-12-28-deepseek-v4.1-flash-1214.json`。经验集与测试集实例隔离。
 
 默认情况下，`run` 会调用 `ExperienceBank::validate_for_experiment()`：启用的卡片必须有至少 2 次已验证成功、`harm_rate < 0.05`、来源任务和非空最近验证时间；不满足时在开始运行前拒绝。`--allow-unverified-experience` 只用于 smoke 或候选库调参，不能用于正式 R0 报告。`meta.json` 会记录该开关。
 
-报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、模型成本分项合计（input_uncached/cache_read/cache_write/output/reasoning/tool/other，单位 micros）、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。附带 `retry_run_rate`（attempts>1 的 run 比例）；原有 `retry_rate` 保留为额外 worker 会话/任务。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。成本分项目前只覆盖计费模型调用，不包含工具、记忆构建、人工或设备成本。
+报告包含：每臂 `success@B` / `CPS@B` 的任务级 bootstrap 95% CI、`0.5B/0.75B/B/1.25B` 预算曲线、`pass^K`、成本分位、模型成本分项合计（input_uncached/cache_read/cache_write/output/reasoning/tool/other，单位 micros）、缓存命中率、失败分类，以及臂间任务级配对 bootstrap CI 和符号翻转置换 p 值。声明 token 预算时，报告新增 `success_at_token_budget`（含 CI）、`tokens_per_success_at_token_budget`、`token_budget_curve`、`token_budget_exhausted_rate`、`total_tokens` 与 token 分位、`total_token_usage` 五桶合计，以及 token 配对比较；`cache_hit_rate` 此时作为独立的效率指标。价格/成本字段保留作诊断，不再作为 R0.1 主结论。附带 `retry_run_rate`（attempts>1 的 run 比例）；原有 `retry_rate` 保留为额外 worker 会话/任务。Bootstrap 默认 10,000 次、固定 seed（见 `BOOTSTRAP_REPETITIONS` / `BOOTSTRAP_SEED`），同一输入报告可复现；不把零成功任务的 CPS 当成 0 或无穷大平均掉。成本分项目前只覆盖计费模型调用，不包含工具、记忆构建、人工或设备成本。
 
-R0.1 起，网关还提供 `/v1/usage/calls`，返回每次模型调用的开始时间戳与 token
-分项；eval 按每次调用时间选择峰谷价并累加实际成本。价格表若提供
-`time_of_day=null` 的基础价行，run 同时记录 `base_cost_micros` /
-`base_cost_components`；当全部 run 都有基础价成本时，报告附挂嵌套
-`base_pricing`（固定基础价完整报告）。R0.1 进一步支持两套独立预算：
-`budget_micros` 服务 actual-time 产品口径，`base_budget_micros` 服务
-fixed-base 机制口径；suite 要求两者全有或全无。主层报告是 actual-time，
-`pricing_scenario` 标明场景；`meta.json` 的 `budgets` 记录两个场景的成本/
-预算字段、预算值和是否独立。固定基础价报告按自己的预算重算成功、预算曲线
-和预算耗尽率。详细预注册规则见 [`docs/r0.1-protocol.md`](../docs/r0.1-protocol.md)。
+2026-12-29 起，预算主口径为总 token：suite 的 `budget_tokens` 取自 dev-20 A
+臂 `tokens.total` 的最近秩 P90×1.5，四个臂共用；`tokens.total` 包含缓存读、
+输出和推理 token，货币价格不参与校准。当前校准报告为
+`eval/calibrations/r0.1-token-2026-12-29-deepseek-v4.1-flash-1214.json`，
+`B_tokens=40305`，dev A 缓存命中率 0.9434。`meta.json` 的 `budgets.primary`
+标明主预算，报告 `primary_budget_unit=tokens`。
 
-预算仍用 dev-20 A 臂最近秩 P90×1.5 分别校准；当前候选校准报告
-`eval/calibrations/r0.1-candidate-2026-12-29-deepseek-v4.1-flash-1214.json`
-复用谷时旧运行，`calibration_coverage=off_peak_only_legacy`，两套预算暂定
-9200 micros，actual 预算必须等覆盖峰谷的 dev-20 A 重校准后才能冻结。
+原来的价格双预算（`budget_micros` / `base_budget_micros`、actual/fixed-base
+`base_pricing`、方案报告和逐调用计费）仍保留，用于 R0 兼容和成本诊断，但
+不再作为 R0.1 的主预算或峰谷校准对象。价格文件仍传给 `run` 以记录成本；
+token 预算为主时不生成嵌套价格场景报告。详细预注册规则见
+[`docs/r0.1-protocol.md`](../docs/r0.1-protocol.md)。
 
-候选任务集 `eval/suites/r0.1-candidate.json` 由
-`eval/build_r01_suite.py` 从冻结的 `r0-main.json` 生成，保留 40+8 任务和
-夹具，只修复 `rs02` 关键词语义、receipt 清单 file/amount 写法和 `bd04`
-边界提示，并为全部任务补齐双预算字段。它仍是旧实例修订，**不是独立
+task 质量修订沿用审计候选：`rs02` 关键词语义、receipt 清单 file/amount 写法
+和 `bd04` 边界提示。当前 token 候选由 `eval/build_r01_token_suite.py` 从
+`eval/suites/r0.1-candidate.json` 生成。它仍是旧实例修订，**不是独立
 holdout**。运行 `python3 eval/test_r01_fixes.py` 可回归候选修复；
-`python3 eval/test_acceptance.py eval/suites/r0.1-candidate.json eval/fixtures`
+`python3 eval/test_acceptance.py eval/suites/r0.1-token-candidate.json eval/fixtures`
 检查全部参考输出。
 
 任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式
@@ -211,4 +214,5 @@ holdout**。运行 `python3 eval/test_r01_fixes.py` 可回归候选修复；
 价格/预算/经验库成立；本轮 B=9200 由谷时开发 A 臂校准但正式运行跨越峰时，
 430 个验收通过的 run 超 B，下一轮必须固定价格场景或按同一峰谷口径校准预算。
 官方逐笔账单对账、独立 harm 审计和完整成本口径（工具、记忆构建、人工、设备）
-仍需补齐。
+仍需补齐。价格预算不再是 R0.1 的阻塞项；当前仍缺独立 holdout 和新的 token
+预算正式运行。

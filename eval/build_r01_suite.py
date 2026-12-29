@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Build the R0.1 candidate suite from the frozen R0 pilot suite.
+"""Build the R0.1 price-budget candidate suite from the frozen R0 pilot suite.
 
 This script only changes task text/acceptance parameters/budgets. It does not
 rewrite the frozen ``r0-main.json`` or its fixtures. The candidate is the
 audit-driven R0.1 task set; it is not an independent holdout and must not be
 used as confirmatory evidence for a memory claim after being inspected here.
+
+The current R0.1 protocol uses total tokens as the primary budget; the
+price-budget suite this script writes is kept for legacy/diagnostic use.
 
 Changes relative to r0-main:
 

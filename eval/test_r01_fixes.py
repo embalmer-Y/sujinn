@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT / "eval" / "suites" / "r0.1-candidate.json"
+SUITE = ROOT / "eval" / "suites" / "r0.1-token-candidate.json"
 ACCEPTANCE = ROOT / "eval" / "acceptance"
 
 
@@ -19,7 +19,7 @@ def load_candidate() -> dict[str, dict]:
     suite = json.loads(SUITE.read_text(encoding="utf-8"))
     tasks = {task["id"]: task for task in suite["tasks"]}
     assert len(tasks) == 48
-    assert all(task.get("base_budget_micros") for task in suite["tasks"])
+    assert all(task.get("budget_tokens") for task in suite["tasks"])
     return tasks
 
 

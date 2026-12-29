@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Calibrate the two unified per-task budgets from the 20-task A-arm dev run.
+"""Legacy price-budget calibration from the 20-task A-arm dev run.
+
+2026-12-29: R0.1's primary budget is total tokens (see
+``calibrate_token_budget.py``). This script is retained for R0 price-budget
+compatibility and cost diagnostics.
 
 Rule (docs/eval-standard-v1.md §3.2 and
 docs/research/deep-02-rigor-and-evaluation.md §4.4):

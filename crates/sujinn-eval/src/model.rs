@@ -66,6 +66,11 @@ pub struct EvalTask {
     pub acceptance_params: Value,
     /// 实际时段价场景的任务预算（产品口径）。
     pub budget_micros: u64,
+    /// 总 token 预算（primary budget）：`tokens.total`，含缓存读和推理 token。
+    /// Suite 要么全部任务都声明，要么全部不声明；声明后 C 臂按 token 预算
+    /// 停止重试，报告给 `success_at_token_budget`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
     /// 固定基础价场景的任务预算。Suite 要么全部任务都声明，要么全部不声明；
     /// 未声明时旧报告沿用 `budget_micros`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +145,14 @@ impl EvalSuite {
         if with_base_budget != 0 && with_base_budget != self.tasks.len() {
             bail!("suite must set base_budget_micros for all tasks or for none");
         }
+        let with_token_budget = self
+            .tasks
+            .iter()
+            .filter(|task| task.budget_tokens.is_some())
+            .count();
+        if with_token_budget != 0 && with_token_budget != self.tasks.len() {
+            bail!("suite must set budget_tokens for all tasks or for none");
+        }
         let mut ids = HashSet::new();
         for task in &self.tasks {
             if task.id.trim().is_empty() {
@@ -162,6 +175,9 @@ impl EvalSuite {
             }
             if task.base_budget_micros == Some(0) {
                 bail!("task {} has a zero base budget", task.id);
+            }
+            if task.budget_tokens == Some(0) {
+                bail!("task {} has a zero token budget", task.id);
             }
             if task
                 .fixture_dir
@@ -210,6 +226,9 @@ pub struct EvalRun {
     pub success_basis: Option<String>,
     pub cost_micros: u64,
     pub budget_micros: u64,
+    /// 总 token 预算；旧 run 没有该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
     /// 固定基础价场景预算；旧 run 没有该字段。缺失时固定的基础价报告
     /// 沿用 `budget_micros`，保持旧报告可复现。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +249,9 @@ pub struct EvalRun {
     pub human_min: f64,
     #[serde(default)]
     pub budget_exhausted: bool,
+    /// 未验收且 token 总量达到 token 预算；旧 run 没有该字段。
+    #[serde(default)]
+    pub token_budget_exhausted: bool,
     /// 本次 run 实际执行的 worker 会话数；A/B/D 为 1，C 至多 4。
     #[serde(default)]
     pub attempts: u32,
@@ -248,6 +270,16 @@ impl EvalRun {
 
     pub fn success_at_budget(&self) -> bool {
         self.accepted() && self.within_budget()
+    }
+
+    /// 总 token 预算下的成功；未声明 token 预算时为 None。
+    pub fn within_token_budget(&self) -> Option<bool> {
+        self.token_budget.map(|budget| self.tokens.total <= budget)
+    }
+
+    pub fn success_at_token_budget(&self) -> Option<bool> {
+        self.token_budget
+            .map(|budget| self.accepted() && self.tokens.total <= budget)
     }
 }
 
@@ -301,6 +333,7 @@ mod tests {
                     acceptance_script: None,
                     acceptance_params: Value::Null,
                     budget_micros: 100,
+                    budget_tokens: None,
                     base_budget_micros: None,
                     kind: TaskKind::Main,
                 },
@@ -315,6 +348,7 @@ mod tests {
                     acceptance_script: None,
                     acceptance_params: Value::Null,
                     budget_micros: 100,
+                    budget_tokens: None,
                     base_budget_micros: None,
                     kind: TaskKind::Boundary,
                 },
@@ -346,6 +380,17 @@ mod tests {
         suite.tasks[1].base_budget_micros = Some(80);
         suite.validate().unwrap();
         suite.tasks[1].base_budget_micros = Some(0);
+        assert!(suite.validate().is_err());
+    }
+
+    #[test]
+    fn token_budgets_must_be_declared_for_all_tasks_or_none() {
+        let mut suite = suite();
+        suite.tasks[0].budget_tokens = Some(1_000);
+        assert!(suite.validate().is_err());
+        suite.tasks[1].budget_tokens = Some(1_000);
+        suite.validate().unwrap();
+        suite.tasks[1].budget_tokens = Some(0);
         assert!(suite.validate().is_err());
     }
 
@@ -429,6 +474,29 @@ mod tests {
         let bd04 = tasks["bd04-far-image-ocr"];
         assert!(bd04.prompt.contains("不要编造金额"));
         assert!(bd04.prompt.contains("不要生成 manifest.csv"));
+    }
+
+    #[test]
+    fn r01_token_candidate_uses_token_total_as_primary_budget() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/suites/r0.1-token-candidate.json");
+        let suite = EvalSuite::from_path(path).unwrap();
+        assert_eq!(suite.tasks.len(), 48);
+        assert_eq!(suite.k, 8);
+        assert_eq!(suite.planned_runs(), 1536);
+        assert!(
+            suite
+                .tasks
+                .iter()
+                .all(|task| task.budget_tokens == Some(40_305))
+        );
+        assert!(
+            suite
+                .tasks
+                .iter()
+                .all(|task| task.base_budget_micros.is_none())
+        );
+        assert!(suite.tasks.iter().all(|task| task.budget_micros == 9_200));
     }
 
     #[test]

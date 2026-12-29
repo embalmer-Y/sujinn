@@ -199,11 +199,14 @@ fn unique_values(values: impl Iterator<Item = u64>) -> Vec<u64> {
     values.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
-/// 报告预注册的两套价格/预算场景。`budget_micros` 与
-/// `base_budget_micros` 都在 suite 中逐任务声明；旧 suite 未声明 base 预算
-/// 时，固定基础价报告沿用实际预算（仅为了复现旧结果）。
+/// 记录预算场景。存在 `budget_tokens` 时，token 总量是主预算；货币预算
+/// （actual/base）只作为成本诊断保留。旧 suite 没有 token 预算时仍以
+/// `budget_micros` 为主（兼容 R0）。
 fn budgets_meta(suite: &EvalSuite, base_price_available: bool) -> serde_json::Value {
     let actual = unique_values(suite.tasks.iter().map(|task| task.budget_micros));
+    let tokens = unique_values(suite.tasks.iter().filter_map(|task| task.budget_tokens));
+    let all_have_tokens =
+        !tokens.is_empty() && suite.tasks.iter().all(|task| task.budget_tokens.is_some());
     let explicit_base = unique_values(
         suite
             .tasks
@@ -221,12 +224,21 @@ fn budgets_meta(suite: &EvalSuite, base_price_available: bool) -> serde_json::Va
         (actual.clone(), "budget_micros", false)
     };
     serde_json::json!({
+        "primary": if all_have_tokens { "tokens" } else { "actual_time" },
+        "tokens": {
+            "metric_field": "tokens.total",
+            "budget_field": "budget_tokens",
+            "budget_tokens": tokens,
+            "available": all_have_tokens,
+            "primary": all_have_tokens
+        },
         "actual": {
             "price_scenario": "actual_time",
             "cost_field": "cost_micros",
             "budget_field": "budget_micros",
             "budget_micros": actual,
-            "available": true
+            "available": true,
+            "primary": !all_have_tokens
         },
         "base": {
             "price_scenario": "fixed_base",
@@ -234,7 +246,8 @@ fn budgets_meta(suite: &EvalSuite, base_price_available: bool) -> serde_json::Va
             "budget_field": base_budget_field,
             "budget_micros": base,
             "independent_budget": independent,
-            "available": base_price_available
+            "available": base_price_available,
+            "primary": false
         }
     })
 }
@@ -419,6 +432,7 @@ async fn run(args: RunArgs) -> Result<()> {
                     success_basis: None,
                     cost_micros: 0,
                     budget_micros,
+                    token_budget: request.task.budget_tokens,
                     base_budget_micros: request.task.base_budget_micros,
                     base_cost_micros: None,
                     base_cost_components: None,
@@ -427,6 +441,7 @@ async fn run(args: RunArgs) -> Result<()> {
                     wall_ms: 0,
                     human_min: 0.0,
                     budget_exhausted: false,
+                    token_budget_exhausted: false,
                     attempts: 1,
                     failure_class: Some(failure),
                 }
@@ -500,26 +515,42 @@ async fn run(args: RunArgs) -> Result<()> {
         runs_path.display(),
         report_path.display()
     );
-    for arm in &report.all_arms {
-        println!(
-            "{}: runs={} success@B={:.3} CPS@B={:?} cost_micros={}",
-            arm.arm.label(),
-            arm.runs,
-            arm.success_at_budget,
-            arm.cps_at_budget_micros,
-            arm.total_cost_micros
-        );
-    }
-    if let Some(base) = &report.base_pricing {
-        for arm in &base.all_arms {
+    if report.primary_budget_unit.as_deref() == Some("tokens") {
+        for arm in &report.all_arms {
+            if let Some(success) = arm.success_at_token_budget {
+                println!(
+                    "{}: runs={} success@B_token={:.3} tokens_per_success={:?} total_tokens={} cache_hit={:?}",
+                    arm.arm.label(),
+                    arm.runs,
+                    success,
+                    arm.tokens_per_success_at_token_budget,
+                    arm.total_tokens,
+                    arm.cache_hit_rate
+                );
+            }
+        }
+    } else {
+        for arm in &report.all_arms {
             println!(
-                "{} (base): runs={} success@B={:.3} CPS@B={:?} cost_micros={}",
+                "{}: runs={} success@B={:.3} CPS@B={:?} cost_micros={}",
                 arm.arm.label(),
                 arm.runs,
                 arm.success_at_budget,
                 arm.cps_at_budget_micros,
                 arm.total_cost_micros
             );
+        }
+        if let Some(base) = &report.base_pricing {
+            for arm in &base.all_arms {
+                println!(
+                    "{} (base): runs={} success@B={:.3} CPS@B={:?} cost_micros={}",
+                    arm.arm.label(),
+                    arm.runs,
+                    arm.success_at_budget,
+                    arm.cps_at_budget_micros,
+                    arm.total_cost_micros
+                );
+            }
         }
     }
     Ok(())
