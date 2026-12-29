@@ -111,3 +111,14 @@ rs02/r04/r08 存在验收规范/严格度问题，bd04 是边界题且高成本�
   仍只有 9/32（OCR/成本问题）。这是下一轮必须同时修价格口径和任务验收的证据。
 - 固定基础价列是 run 级 token 粗略重算，不是官方新 run；正式结果必须用
   新的逐调用计费和预注册预算重新运行。
+
+## 6. 后续处置（2026-12-29）
+
+- 上述修复已进入 `eval/suites/r0.1-candidate.json`：
+  rs02 改为 `required_any` 语义变体；receipt 清单明确 `file` 列语义并启用
+  `file=basename`、`amount=number`（r02 合计同样按数值）；bd04 prompt 明确
+  无金额时的边界行为。
+- 预注册的双价格/预算口径见 `docs/r0.1-protocol.md`；当前 actual 预算仍复用
+  谷时旧 dev A 运行，需峰谷覆盖重校准，故候选 suite 暂未冻结。
+- 候选 suite 仍使用 R0 pilot 的同一批任务实例，不是独立 holdout；不能把
+  修复后的候选结果当作记忆的确认性结论。旧 `r0-main` 和冻结 R0 报告未改。

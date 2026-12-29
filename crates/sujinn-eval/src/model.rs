@@ -64,7 +64,12 @@ pub struct EvalTask {
     pub acceptance_script: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub acceptance_params: Value,
+    /// 实际时段价场景的任务预算（产品口径）。
     pub budget_micros: u64,
+    /// 固定基础价场景的任务预算。Suite 要么全部任务都声明，要么全部不声明；
+    /// 未声明时旧报告沿用 `budget_micros`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_budget_micros: Option<u64>,
     #[serde(default)]
     pub kind: TaskKind,
 }
@@ -127,6 +132,14 @@ impl EvalSuite {
         if self.tasks.is_empty() {
             bail!("suite has no tasks");
         }
+        let with_base_budget = self
+            .tasks
+            .iter()
+            .filter(|task| task.base_budget_micros.is_some())
+            .count();
+        if with_base_budget != 0 && with_base_budget != self.tasks.len() {
+            bail!("suite must set base_budget_micros for all tasks or for none");
+        }
         let mut ids = HashSet::new();
         for task in &self.tasks {
             if task.id.trim().is_empty() {
@@ -146,6 +159,9 @@ impl EvalSuite {
             }
             if task.budget_micros == 0 {
                 bail!("task {} has a zero budget", task.id);
+            }
+            if task.base_budget_micros == Some(0) {
+                bail!("task {} has a zero base budget", task.id);
             }
             if task
                 .fixture_dir
@@ -194,6 +210,10 @@ pub struct EvalRun {
     pub success_basis: Option<String>,
     pub cost_micros: u64,
     pub budget_micros: u64,
+    /// 固定基础价场景预算；旧 run 没有该字段。缺失时固定的基础价报告
+    /// 沿用 `budget_micros`，保持旧报告可复现。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_budget_micros: Option<u64>,
     /// 固定基础价场景下的模型成本（不带时段）；旧 run 没有该字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_cost_micros: Option<u64>,
@@ -281,6 +301,7 @@ mod tests {
                     acceptance_script: None,
                     acceptance_params: Value::Null,
                     budget_micros: 100,
+                    base_budget_micros: None,
                     kind: TaskKind::Main,
                 },
                 EvalTask {
@@ -294,6 +315,7 @@ mod tests {
                     acceptance_script: None,
                     acceptance_params: Value::Null,
                     budget_micros: 100,
+                    base_budget_micros: None,
                     kind: TaskKind::Boundary,
                 },
             ],
@@ -313,6 +335,17 @@ mod tests {
     fn duplicate_tasks_are_rejected() {
         let mut suite = suite();
         suite.tasks[1].id = "task-a".into();
+        assert!(suite.validate().is_err());
+    }
+
+    #[test]
+    fn base_budgets_must_be_declared_for_all_tasks_or_none() {
+        let mut suite = suite();
+        suite.tasks[0].base_budget_micros = Some(80);
+        assert!(suite.validate().is_err());
+        suite.tasks[1].base_budget_micros = Some(80);
+        suite.validate().unwrap();
+        suite.tasks[1].base_budget_micros = Some(0);
         assert!(suite.validate().is_err());
     }
 
@@ -357,6 +390,45 @@ mod tests {
         }
         assert_eq!(families.len(), 5);
         assert!(families.values().all(|count| *count == 8), "{families:?}");
+    }
+
+    #[test]
+    fn r01_candidate_declares_both_budgets_and_audit_fixes() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/suites/r0.1-candidate.json");
+        let suite = EvalSuite::from_path(path).unwrap();
+        assert_eq!(suite.k, 8);
+        assert_eq!(suite.tasks.len(), 48);
+        assert_eq!(suite.planned_runs(), 1536);
+        assert!(
+            suite
+                .tasks
+                .iter()
+                .all(|task| task.budget_micros == 9200 && task.base_budget_micros == Some(9200))
+        );
+        let tasks: std::collections::HashMap<&str, &EvalTask> = suite
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
+        let rs02 = tasks["rs02-compare-runtime"];
+        let keywords = rs02.acceptance_params["required_keywords"]
+            .as_array()
+            .unwrap();
+        assert!(!keywords.iter().any(|keyword| keyword == "不是沙箱"));
+        assert!(
+            rs02.acceptance_params["required_any"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|keyword| keyword == "不是安全边界")
+        );
+        let r04 = &tasks["r04-archive-by-month"].acceptance_params["manifest"];
+        assert_eq!(r04["normalizers"]["file"], "basename");
+        assert_eq!(r04["normalizers"]["amount"], "number");
+        let bd04 = tasks["bd04-far-image-ocr"];
+        assert!(bd04.prompt.contains("不要编造金额"));
+        assert!(bd04.prompt.contains("不要生成 manifest.csv"));
     }
 
     #[test]

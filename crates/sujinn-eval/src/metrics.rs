@@ -11,6 +11,9 @@ use crate::{Arm, EvalRun, EvalSuite, TaskKind};
 /// 任务级 bootstrap 重采样次数。固定 seed 保证报告可复现。
 pub const BOOTSTRAP_REPETITIONS: u32 = 10_000;
 pub const BOOTSTRAP_SEED: u64 = 0x5A17_E202_6122_8000;
+/// 两个预注册价格场景：逐调用按实际时间选峰谷价 / 固定时间无关基础价。
+pub const ACTUAL_TIME_SCENARIO: &str = "actual_time";
+pub const FIXED_BASE_SCENARIO: &str = "fixed_base";
 
 /// 单个臂的统计。金额单位为 micros；CPS 是每成功任务成本。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -372,6 +375,9 @@ pub struct EvalReport {
     pub boundary_comparisons: Vec<PairedComparison>,
     pub bootstrap_repetitions: u32,
     pub bootstrap_seed: u64,
+    /// 本报告使用的价格场景；旧报告没有该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_scenario: Option<String>,
     /// 同一批 runs 在固定基础价（time_of_day=null）下的完整报告；
     /// 只有所有 run 都有 base cost 时才生成。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,25 +386,36 @@ pub struct EvalReport {
 
 /// 校验 suite 与 runs 的归属关系，然后按 suite.arms 计算各臂指标。
 pub fn evaluate(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
-    let mut report = evaluate_core(suite, runs)?;
+    let mut report = evaluate_core(suite, runs, ACTUAL_TIME_SCENARIO)?;
     if !runs.is_empty() && runs.iter().all(|run| run.base_cost_micros.is_some()) {
         let base_runs: Vec<EvalRun> = runs
             .iter()
             .map(|run| {
                 let mut base = run.clone();
                 base.cost_micros = run.base_cost_micros.unwrap_or_default();
+                base.budget_micros = run.base_budget_micros.unwrap_or(run.budget_micros);
+                base.base_budget_micros = None;
                 base.cost_components = run.base_cost_components.clone().unwrap_or_default();
                 base.base_cost_micros = None;
                 base.base_cost_components = None;
+                base.budget_exhausted = !base.accepted() && base.cost_micros >= base.budget_micros;
                 base
             })
             .collect();
-        report.base_pricing = Some(Box::new(evaluate_core(suite, &base_runs)?));
+        report.base_pricing = Some(Box::new(evaluate_core(
+            suite,
+            &base_runs,
+            FIXED_BASE_SCENARIO,
+        )?));
     }
     Ok(report)
 }
 
-fn evaluate_core(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
+fn evaluate_core(
+    suite: &EvalSuite,
+    runs: &[EvalRun],
+    pricing_scenario: &str,
+) -> Result<EvalReport> {
     let known_tasks: HashSet<&str> = suite.tasks.iter().map(|task| task.id.as_str()).collect();
     let known_arms: HashSet<Arm> = suite.arms.iter().copied().collect();
     for run in runs {
@@ -453,6 +470,7 @@ fn evaluate_core(suite: &EvalSuite, runs: &[EvalRun]) -> Result<EvalReport> {
         boundary_comparisons: comparisons(suite, &boundary_runs),
         bootstrap_repetitions: BOOTSTRAP_REPETITIONS,
         bootstrap_seed: BOOTSTRAP_SEED,
+        pricing_scenario: Some(pricing_scenario.to_string()),
         base_pricing: None,
     })
 }
@@ -572,6 +590,7 @@ mod tests {
             success_basis: accepted.then(|| "test".to_string()),
             cost_micros: cost,
             budget_micros: 500,
+            base_budget_micros: None,
             base_cost_micros: None,
             base_cost_components: None,
             tokens: TokenUsage::new(90, 10, 0, 5, 0),
@@ -678,6 +697,53 @@ mod tests {
         assert_eq!(no_memory.success_at_budget, 0.5);
         assert_eq!(experience.successes_at_budget, 2);
         assert_eq!(experience.success_at_budget, 1.0);
+    }
+
+    #[test]
+    fn base_pricing_report_uses_independent_base_budgets() {
+        let suite: EvalSuite = serde_json::from_value(json!({
+            "name": "dual-budget",
+            "version": "1",
+            "k": 4,
+            "arms": ["no_memory"],
+            "tasks": [{
+                "id": "t1",
+                "family": "f",
+                "title": "1",
+                "prompt": "1",
+                "budget_micros": 500,
+                "base_budget_micros": 300
+            }]
+        }))
+        .unwrap();
+        let with_costs = |repeat, actual, base| {
+            let mut value = run("t1", Arm::NoMemory, repeat, true, actual);
+            value.base_budget_micros = Some(300);
+            value.base_cost_micros = Some(base);
+            value.base_cost_components = Some(CostComponents::default());
+            value
+        };
+        // 实际预算下 2/4 成功；固定基础价预算与成本下 3/4 成功。
+        let runs = vec![
+            with_costs(0, 400, 350),
+            with_costs(1, 400, 200),
+            with_costs(2, 600, 200),
+            with_costs(3, 600, 100),
+        ];
+        let report = evaluate(&suite, &runs).unwrap();
+        assert_eq!(
+            report.pricing_scenario.as_deref(),
+            Some(ACTUAL_TIME_SCENARIO)
+        );
+        let actual = &report.all_arms[0];
+        assert_eq!(actual.successes_at_budget, 2);
+        assert_eq!(actual.success_at_budget, 0.5);
+        let base = report.base_pricing.as_ref().expect("base pricing report");
+        assert_eq!(base.pricing_scenario.as_deref(), Some(FIXED_BASE_SCENARIO));
+        let base_metrics = &base.all_arms[0];
+        assert_eq!(base_metrics.successes_at_budget, 3);
+        assert_eq!(base_metrics.success_at_budget, 0.75);
+        assert_eq!(base_metrics.total_cost_micros, 850);
     }
 
     #[test]

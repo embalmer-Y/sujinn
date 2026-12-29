@@ -107,6 +107,7 @@ impl<B: EvalBackend> EvalRunner<B> {
         let arm = request.arm;
         let repeat_index = request.repeat_index;
         let budget_micros = request.task.budget_micros;
+        let base_budget_micros = request.task.base_budget_micros;
         let output = self
             .backend
             .run(request)
@@ -122,6 +123,7 @@ impl<B: EvalBackend> EvalRunner<B> {
             success_basis: output.success_basis,
             cost_micros: output.cost_micros,
             budget_micros,
+            base_budget_micros,
             base_cost_micros: output.base_cost_micros,
             base_cost_components: output.base_cost_components,
             tokens: output.tokens,
@@ -183,7 +185,8 @@ mod tests {
                 "family": "file",
                 "title": "runner task",
                 "prompt": "do it",
-                "budget_micros": 500
+                "budget_micros": 500,
+                "base_budget_micros": 400
             }]
         }))
         .unwrap()
@@ -207,6 +210,7 @@ mod tests {
         let runs = runner.run_suite(&suite()).await.unwrap();
         assert_eq!(runs.len(), 4);
         assert_eq!(runs[0].budget_micros, 500);
+        assert_eq!(runs[0].base_budget_micros, Some(400));
         assert_eq!(runs[0].task_id, "task-1");
         assert_eq!(runs[0].outcome, TaskOutcomeKind::Accepted);
         assert_eq!(runs[2].outcome, TaskOutcomeKind::Failed);

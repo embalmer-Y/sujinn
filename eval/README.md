@@ -1,12 +1,14 @@
-# sujinn R0 评测集
+# sujinn R0 / R0.1 评测集
 
 - `suites/r0-main.json`：40 个主任务（文件转换、表格整理、票据归档、资料调研、定时摘要/跟进各 8 个）+ 8 个边界任务；K=8、四臂，共 1536 次计划运行。
+- `suites/r0.1-candidate.json`：从 R0 pilot 派生的候选修订（同 40+8 任务与夹具，修验收/prompt，并声明双预算）；不是独立 holdout。
 - `fixtures/<task-id>/`：合成夹具，不含真实客户数据。
 - `suites/dev-20.json`：20 个开发/调参任务（5 族各 4 个，K=1）；与 40+8 测试集实例隔离，不能进入最终测试报告。
 - `dev_fixtures/<task-id>/`：开发任务夹具。
 - `acceptance/`：独立 Python 验收器；输入 JSON，输出 `{accepted, success_basis, failure_class, checks}`。表验收可按列声明可选 `normalizers`（`number` / `basename` / `date`），例如接受 `6 CNY` 与 `6` 等价；旧 suite 未声明时不改变行为。
 - `build_r0.py`：重建夹具和 `r0-main.json` 的生成脚本。
 - `build_dev.py`：重建开发夹具和 `dev-20.json` 的生成脚本。
+- `build_r01_suite.py`：从冻结 `r0-main.json` 生成 R0.1 候选 suite（不改旧 suite/夹具）。
 - `task-audit-2026-12-28.md`：R0 任务/验收审计与下一版修复项。
 
 预算已用 20 个开发任务的真实 A 臂运行校准：全局统一
@@ -14,6 +16,9 @@
 和 `r0-main.json` 的全部任务（含边界任务），四臂共用同一 B。证据见
 `calibrations/2026-12-28-deepseek-v4.1-flash-1214.json`。旧的任务族临时预算
 已作废。正式实验仍需冻结模型、价格表、工具和 harness 版本。
+R0.1 候选增加独立的固定基础价预算，当前校准文件为
+`calibrations/r0.1-candidate-2026-12-29-deepseek-v4.1-flash-1214.json`；
+其实际时段预算尚未覆盖峰时，正式运行前需重校准（见 `docs/r0.1-protocol.md`）。
 
 本地自检（不调用模型）：
 
@@ -21,6 +26,16 @@
 python3 eval/build_r0.py
 python3 eval/test_acceptance.py
 cargo run -p sujinn-eval -- validate eval/suites/r0-main.json
+```
+
+R0.1 候选自检（先在已有校准报告上生成候选，不调用模型）：
+
+```bash
+python3 eval/build_r01_suite.py
+python3 eval/test_acceptance.py eval/suites/r0.1-candidate.json eval/fixtures
+python3 eval/test_r01_fixes.py
+python3 eval/test_normalizers.py
+cargo run -p sujinn-eval -- validate eval/suites/r0.1-candidate.json
 ```
 
 开发任务自检：
@@ -170,8 +185,25 @@ R0.1 起，网关还提供 `/v1/usage/calls`，返回每次模型调用的开始
 分项；eval 按每次调用时间选择峰谷价并累加实际成本。价格表若提供
 `time_of_day=null` 的基础价行，run 同时记录 `base_cost_micros` /
 `base_cost_components`；当全部 run 都有基础价成本时，报告附挂嵌套
-`base_pricing`（相同臂/预算/预算曲线/比较的固定基础价报告）。当前主预算 B
-仍共用；若下一轮要分别预注册 base/actual 两套 B，需要在协议里明确并扩字段。
+`base_pricing`（固定基础价完整报告）。R0.1 进一步支持两套独立预算：
+`budget_micros` 服务 actual-time 产品口径，`base_budget_micros` 服务
+fixed-base 机制口径；suite 要求两者全有或全无。主层报告是 actual-time，
+`pricing_scenario` 标明场景；`meta.json` 的 `budgets` 记录两个场景的成本/
+预算字段、预算值和是否独立。固定基础价报告按自己的预算重算成功、预算曲线
+和预算耗尽率。详细预注册规则见 [`docs/r0.1-protocol.md`](../docs/r0.1-protocol.md)。
+
+预算仍用 dev-20 A 臂最近秩 P90×1.5 分别校准；当前候选校准报告
+`eval/calibrations/r0.1-candidate-2026-12-29-deepseek-v4.1-flash-1214.json`
+复用谷时旧运行，`calibration_coverage=off_peak_only_legacy`，两套预算暂定
+9200 micros，actual 预算必须等覆盖峰谷的 dev-20 A 重校准后才能冻结。
+
+候选任务集 `eval/suites/r0.1-candidate.json` 由
+`eval/build_r01_suite.py` 从冻结的 `r0-main.json` 生成，保留 40+8 任务和
+夹具，只修复 `rs02` 关键词语义、receipt 清单 file/amount 写法和 `bd04`
+边界提示，并为全部任务补齐双预算字段。它仍是旧实例修订，**不是独立
+holdout**。运行 `python3 eval/test_r01_fixes.py` 可回归候选修复；
+`python3 eval/test_acceptance.py eval/suites/r0.1-candidate.json eval/fixtures`
+检查全部参考输出。
 
 任务集需要与经验集/测试实例隔离；当前所有夹具都是测试用合成数据。正式
 40+8 / K=8 / 四臂运行已完成，报告与原始 runs 证据在

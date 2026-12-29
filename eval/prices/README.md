@@ -61,7 +61,13 @@ published base rates. New `sujinn-eval run` records both:
 - `base_cost_micros` / `base_cost_components`: fixed-base cost, computed from
   the base row regardless of when the call ran.
 
-The report includes a nested `base_pricing` report (same arms, budgets,
-budget curves and comparisons) when every run has a base cost. The primary R0
-report remains the old `...-2026-12-28.json` artifact; the dual table is for
-subsequent runs and must not rewrite historical results.
+When every run has a base cost, the report includes a nested `base_pricing`
+report with the same arms, comparisons and budget curves. R0.1 suites may
+declare a separate `base_budget_micros` per task; the base report then uses
+that budget for success@B, budget curves and budget-exhausted rates. If a
+legacy suite does not declare base budgets, the base report falls back to
+`budget_micros` to keep old reports reproducible. `meta.json` records both
+scenarios under `budgets`.
+
+The primary R0 report remains the old `...-2026-12-28.json` artifact; the dual
+table is for subsequent runs and must not rewrite historical results.

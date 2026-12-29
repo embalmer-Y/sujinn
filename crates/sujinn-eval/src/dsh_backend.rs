@@ -923,6 +923,7 @@ mod tests {
             acceptance_script: None,
             acceptance_params: serde_json::Value::Null,
             budget_micros: 10_000_000,
+            base_budget_micros: None,
             kind: crate::TaskKind::Main,
         }
     }
@@ -1224,6 +1225,7 @@ mod tests {
                 acceptance_script: None,
                 acceptance_params: serde_json::Value::Null,
                 budget_micros: 10_000_000,
+                base_budget_micros: None,
                 kind: crate::TaskKind::Main,
             },
             arm: crate::Arm::NoMemory,
@@ -1323,6 +1325,7 @@ mod tests {
                 acceptance_script: None,
                 acceptance_params: serde_json::Value::Null,
                 budget_micros: 10_000_000,
+                base_budget_micros: None,
                 kind: crate::TaskKind::Main,
             },
             arm: crate::Arm::NoMemory,
@@ -1469,6 +1472,7 @@ print(json.dumps({"accepted": accepted, "success_basis": "test", "failure_class"
             acceptance_script: Some("check.py".into()),
             acceptance_params: serde_json::json!({"need": "yes"}),
             budget_micros: 100,
+            base_budget_micros: None,
             kind: crate::TaskKind::Main,
         };
         let verifier = ScriptAcceptance::new(&script_root);

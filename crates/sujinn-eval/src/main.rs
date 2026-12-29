@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -194,6 +195,50 @@ fn write_meta(path: &Path, meta: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn unique_values(values: impl Iterator<Item = u64>) -> Vec<u64> {
+    values.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// 报告预注册的两套价格/预算场景。`budget_micros` 与
+/// `base_budget_micros` 都在 suite 中逐任务声明；旧 suite 未声明 base 预算
+/// 时，固定基础价报告沿用实际预算（仅为了复现旧结果）。
+fn budgets_meta(suite: &EvalSuite, base_price_available: bool) -> serde_json::Value {
+    let actual = unique_values(suite.tasks.iter().map(|task| task.budget_micros));
+    let explicit_base = unique_values(
+        suite
+            .tasks
+            .iter()
+            .filter_map(|task| task.base_budget_micros),
+    );
+    let all_have_base = !explicit_base.is_empty()
+        && suite
+            .tasks
+            .iter()
+            .all(|task| task.base_budget_micros.is_some());
+    let (base, base_budget_field, independent) = if all_have_base {
+        (explicit_base, "base_budget_micros", true)
+    } else {
+        (actual.clone(), "budget_micros", false)
+    };
+    serde_json::json!({
+        "actual": {
+            "price_scenario": "actual_time",
+            "cost_field": "cost_micros",
+            "budget_field": "budget_micros",
+            "budget_micros": actual,
+            "available": true
+        },
+        "base": {
+            "price_scenario": "fixed_base",
+            "cost_field": "base_cost_micros",
+            "budget_field": base_budget_field,
+            "budget_micros": base,
+            "independent_budget": independent,
+            "available": base_price_available
+        }
+    })
+}
+
 async fn run(args: RunArgs) -> Result<()> {
     let suite = filtered_suite(EvalSuite::from_path(&args.suite)?, &args)?;
     let price_text = fs::read_to_string(&args.price_file)
@@ -205,6 +250,7 @@ async fn run(args: RunArgs) -> Result<()> {
     let base_pricing_available = price_table
         .price_for_base(&args.provider, &args.model)
         .is_ok();
+    let budgets_meta = budgets_meta(&suite, base_pricing_available);
 
     let experience = match &args.experience {
         Some(path) => Some((path.clone(), ExperienceBank::from_path(path)?)),
@@ -327,6 +373,7 @@ async fn run(args: RunArgs) -> Result<()> {
         },
         "price_file": args.price_file,
         "base_pricing": base_pricing_available,
+        "budgets": budgets_meta,
         "fixture_root": fixture_root,
         "acceptance_root": acceptance_root,
         "tools_mcp": tools_mcp,
@@ -372,6 +419,7 @@ async fn run(args: RunArgs) -> Result<()> {
                     success_basis: None,
                     cost_micros: 0,
                     budget_micros,
+                    base_budget_micros: request.task.base_budget_micros,
                     base_cost_micros: None,
                     base_cost_components: None,
                     tokens: Default::default(),
@@ -427,6 +475,7 @@ async fn run(args: RunArgs) -> Result<()> {
         },
         "price_file": args.price_file,
         "base_pricing": base_pricing_available,
+        "budgets": budgets_meta,
         "fixture_root": fixture_root,
         "acceptance_root": acceptance_root,
         "tools_mcp": tools_mcp,

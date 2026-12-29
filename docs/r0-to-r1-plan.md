@@ -8,9 +8,18 @@
 `base_pricing` 报告、`retry_run_rate`、可选表列归一化，并完成
 `eval/task-audit-2026-12-28.md`。R1 预检：本机缺 JDK/Gradle/ADB/Android
 SDK/NDK/tawcroot；DSH 原生工具裁剪单测在全 workspace 测试中通过，逐调用
-usage 已落到网关/eval，但尚未抽成独立 R1 engine 组件。尚未完成：base/actual
-独立预算、新 holdout、Android 工具链/许可证决定、R1 手机 App 代码。以下计划
-仍是待办主线。
+usage 已落到网关/eval，但尚未抽成独立 R1 engine 组件。
+
+**实施记录（2026-12-29）**：用户要求“继续按照计划推进”。已完成 R0.1
+base/actual 独立预算：suite/run 增加 `base_budget_micros`，基础价嵌套报告按
+自己的预算重算成功与预算曲线，meta 记录两套价格场景和预算，校准脚本分别按
+P90×1.5 计算 actual/base B。生成候选任务集
+`eval/suites/r0.1-candidate.json`（rs02 语义验收、receipt file/amount 归一化、
+bd04 边界提示），新增 `test_r01_fixes.py` 与预注册协议
+`docs/r0.1-protocol.md`。当前校准复用谷时旧 dev 运行
+（`off_peak_only_legacy`），两套 B 暂定 9200，**actual 预算仍需覆盖峰谷的
+dev-20 A 重校准**；独立 holdout、Android 工具链/许可证决定、R1 手机 App 代码
+仍未完成。以下计划仍是待办主线。
 
 ## 0. 当前判断
 

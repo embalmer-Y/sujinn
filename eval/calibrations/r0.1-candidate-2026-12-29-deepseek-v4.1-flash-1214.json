@@ -1,0 +1,107 @@
+{
+  "generated_at": "2026-12-29T05:27:58.400423+00:00",
+  "rule": "two pre-registered scenarios; each unified B = nearest-rank P90 of all A-arm dev run costs * 1.5",
+  "source_runs": "eval/runs/deepseek-pilot/dev-A-calibration/runs.jsonl",
+  "source_dev_suite": "eval/suites/dev-20.json",
+  "arm": "no_memory",
+  "runs": 20,
+  "p90_cost_micros": 6133,
+  "budget_micros": 9200,
+  "base_p90_cost_micros": 6133,
+  "base_budget_micros": 9200,
+  "base_cost_source": "assumed_equal_to_actual_offpeak",
+  "calibration_coverage": "off_peak_only_legacy",
+  "scenarios": {
+    "actual": {
+      "price_scenario": "actual_time",
+      "p90_cost_micros": 6133,
+      "budget_micros": 9200
+    },
+    "base": {
+      "price_scenario": "fixed_base",
+      "p90_cost_micros": 6133,
+      "budget_micros": 9200,
+      "cost_source": "assumed_equal_to_actual_offpeak"
+    }
+  },
+  "meta": {
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "provider": "shengsuanyun",
+    "price_table": {
+      "id": "shengsuanyun-deepseek-v4.1-flash-1214-2026-12-28",
+      "currency": "CNY",
+      "effective_from": "2026-12-28"
+    },
+    "suite": "dev-20",
+    "suite_version": "dev-2026-12-28",
+    "k": 1
+  },
+  "families": {
+    "file_convert": {
+      "runs": 4,
+      "min": 3300,
+      "max": 7502,
+      "mean": 4503.75,
+      "p90": 7502,
+      "task_costs": {
+        "dev-20@dev-2026-12-28:dev-fc01-merge:A:0": 3369,
+        "dev-20@dev-2026-12-28:dev-fc02-docx-md:A:0": 7502,
+        "dev-20@dev-2026-12-28:dev-fc03-xlsx-csv:A:0": 3300,
+        "dev-20@dev-2026-12-28:dev-fc04-pdf-docx:A:0": 3844
+      }
+    },
+    "receipt_archive": {
+      "runs": 4,
+      "min": 3398,
+      "max": 8443,
+      "mean": 5599.0,
+      "p90": 8443,
+      "task_costs": {
+        "dev-20@dev-2026-12-28:dev-rc01-manifest:A:0": 6133,
+        "dev-20@dev-2026-12-28:dev-rc02-duplicates:A:0": 4422,
+        "dev-20@dev-2026-12-28:dev-rc03-month:A:0": 8443,
+        "dev-20@dev-2026-12-28:dev-rc04-merge:A:0": 3398
+      }
+    },
+    "research_draft": {
+      "runs": 4,
+      "min": 2460,
+      "max": 2881,
+      "mean": 2648.25,
+      "p90": 2881,
+      "task_costs": {
+        "dev-20@dev-2026-12-28:dev-rs01-summarize-two:A:0": 2534,
+        "dev-20@dev-2026-12-28:dev-rs02-pdf-question:A:0": 2460,
+        "dev-20@dev-2026-12-28:dev-rs03-actions:A:0": 2881,
+        "dev-20@dev-2026-12-28:dev-rs04-docx-brief:A:0": 2718
+      }
+    },
+    "scheduled_followup": {
+      "runs": 4,
+      "min": 3101,
+      "max": 3682,
+      "mean": 3353.0,
+      "p90": 3682,
+      "task_costs": {
+        "dev-20@dev-2026-12-28:dev-sf01-overdue:A:0": 3472,
+        "dev-20@dev-2026-12-28:dev-sf02-followups:A:0": 3157,
+        "dev-20@dev-2026-12-28:dev-sf03-weekly:A:0": 3682,
+        "dev-20@dev-2026-12-28:dev-sf04-unpaid:A:0": 3101
+      }
+    },
+    "spreadsheet_cleanup": {
+      "runs": 4,
+      "min": 2351,
+      "max": 4066,
+      "mean": 3038.25,
+      "p90": 4066,
+      "task_costs": {
+        "dev-20@dev-2026-12-28:dev-sp01-dedupe-clean:A:0": 4066,
+        "dev-20@dev-2026-12-28:dev-sp02-totals:A:0": 2351,
+        "dev-20@dev-2026-12-28:dev-sp03-filter:A:0": 2949,
+        "dev-20@dev-2026-12-28:dev-sp04-rank:A:0": 2787
+      }
+    }
+  },
+  "note": "The A calibration runs were executed with provisional task budgets; budget does not affect the A-arm measured cost. The calibrated unified actual/base budgets are written to all tasks and apply to all arms. If cost_source is assumed_equal_to_actual_offpeak, the old dev run was off-peak only; both scenarios are provisional for a formal R0.1 run. Re-run dev-20 A with the dual price table across the relevant peak and off-peak windows before freezing the actual budget."
+}
