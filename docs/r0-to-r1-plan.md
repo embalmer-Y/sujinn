@@ -50,7 +50,20 @@ tokens/success、token 预算曲线、token 比较、总 token/分位/五桶和
 token 诊断：A/B/C/D 为
 89.3%/91.9%/88.8%/90.9%，A−B 仍不显著（约 −2.6pp，p≈0.32），缓存命中率
 95.3–95.9%；这只是诊断，不替代预注册结果。独立 holdout、正式 token 预算
-重跑、Android 工具链/许可证仍未完成。
+重跑仍未完成；Android 工具链随后完成（见下）。
+
+**实施记录（2026-12-29，Android 工具链）**：在用户确认空间和许可证后，本机
+安装 OpenJDK 17、Gradle 9.9.4、Android SDK：cmdline-tools 24.0、
+platform-tools 37.0.3、platforms android-36 与 android-37.2、build-tools
+36.0.0 与 37.0.0；全部 Android SDK 许可证已接受（`/opt/android-sdk/licenses`）。
+新增 `apps/android` 最小 Kotlin + Compose App（`compileSdk 37.2`、
+`targetSdk 36`、`minSdk 29`、AGP 9.5.3、Compose BOM 2026.12.00），用 AGP 的
+`linux_arm64` aapt2 成功生成 `app-debug.apk`（约 32MB，包名
+`com.sujinn.app`，v2 debug 签名已用 `apksigner` 验证）。本机官方 SDK 的
+`adb`/build-tools `aapt2`/新的 `android` CLI 是 x86_64，不能直接执行；
+`sdkmanager` 通过 Java `SdkManagerCli` 包装可用。真机安装/运行还需 ARM64
+`adb` 或外部设备。App 目前只是工具链烟测，尚无 tawcroot、ACP/IPC、
+SAF/FGS、Keystore 或业务界面。
 
 ## 0. 当前判断
 
@@ -137,19 +150,23 @@ R1 目标不是做完整产品，而是证明手机上的最小闭环可运行�
 tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 最小服务槽。
 
-### 2.1 先做 preflight（当前环境检查结论）
+### 2.1 工具链 preflight（2026-12-29 更新）
 
-当前这台设备的 Ubuntu/PRoot 环境中 **没有** `java`/`gradle`/`adb`/
-Android SDK/NDK，也没有 `tawcroot`。因此在 R1 App spike 前必须二选一：
+已完成：
 
-- 允许在本机安装 JDK/Gradle/Android SDK/NDK（需确认存储、下载和构建时间），
-  并准备 tawcroot 的最小启动包；或
-- 提供一台外部 Android 构建机/真机测试环境；本机只做 engine、DSH、token
-  proxy 和协议级验证。
+- OpenJDK 17、Gradle 9.9.4、Android SDK cmdline-tools 24.0 /
+  platform-tools 37.0.3 / platforms android-36 与 android-37.2 /
+  build-tools 36.0.0 与 37.0.0；全部 SDK 许可证已接受。
+- 最小 Kotlin + Compose App 已建在 `apps/android`，AGP 9.5.3 使用
+  `linux_arm64` aapt2 成功编出 debug APK；`targetSdk=36`，`minSdk=29`。
 
-R1 还需要两个前置决定：tawc GPL-3.0 与 App/engine 许可证如何兼容（v2 倾向
-客户端/引擎 AGPL-3.0、云端闭源），以及是否接受云账号/模型网关控制面。
-这两项未定会阻塞产品化，但不阻塞下列引擎级验证。
+仍缺：
+
+- ARM64 `adb` 或外部真机；当前 SDK 的 `adb` 与 build-tools 原生二进制是
+  x86_64（Gradle 构建使用的 AGP arm64 aapt2 不受影响）。
+- `tawcroot` rootfs/启动包；真机冷启动、FGS、SAF、Keystore 等验证尚未做。
+- 产品化决定：tawc GPL-3.0 与客户端/引擎许可证（倾向 AGPL-3.0、云端闭源），
+  以及云账号/模型网关控制面。这两项阻塞产品化，不阻塞引擎级验证。
 
 ### 2.2 引擎级验证（不依赖 Android SDK，可先做）
 
@@ -168,7 +185,7 @@ R1 还需要两个前置决定：tawc GPL-3.0 与 App/engine 许可证如何兼�
 验收：负向工具裁剪测试、token 预算拒绝测试、usage/token 账本一致性测试、
 服务槽端到端测试。全部不依赖真实厂商 key 也能跑（本地网关/mock 上游）。
 
-### 2.3 Android 最小闭包（工具链就绪后）
+### 2.3 Android 最小闭包（工具链已验证，功能闭环未做）
 
 1. Kotlin/Compose 最小 App：启动/停止 tawcroot guest，用 ACP/IPC 调 engine，
    SAF 导入/导出，Keystore，FGS 通知，任务卡/审批，设备电量/热探针。
@@ -198,16 +215,17 @@ rootfs；只把适配器和契约测试放进仓库。服务槽先作为内部/�
 ## 4. 建议顺序
 
 1. **第一批（现在）**：R0.1 token 预算/任务 QA 的代码与文档；R1 引擎级工具裁剪、
-   token proxy 契约；确认 Android 工具链与许可证决定。
-2. **第二批**：工具链就绪后搭最小 Android App + tawcroot + DSH ACP；
+   token proxy 契约；Android SDK 工具链已验证（tawc/云许可证仍待确认）。
+2. **第二批**：在 `apps/android` 最小 App 上接 tawcroot + DSH ACP；
    同时跑 dev-only 记忆候选实验。
 3. **第三批**：最小服务槽/Qwen Code 适配器 spike；R1 gate 评审。
 4. **R2 决策**：通过后做 App 与云控制面；否则继续修 R1。
 
 ## 5. 需要用户确认的事项
 
-1. **Android 构建环境**：允许在这台设备安装 JDK/Gradle/Android SDK/NDK，
-   还是提供外部构建机？当前 preflight 为“缺失”。
+1. **Android 构建环境（2026-12-29 已安装）**：JDK/Gradle/SDK 已装并验证最小
+   Compose debug APK；仍需 ARM64 `adb`/真机与 tawcroot 启动包。若后续 arm64
+   构建继续受限，再决定是否改用外部 x86_64 构建机。
 2. **运行时许可证**：tawc GPL-3.0 与 sujinn App/engine 的关系按 AGPL-3.0
    开源客户端+引擎、云端闭源推进，还是另选运行时路径？
 3. **R0.1 主口径（2026-12-29 已决定）**：使用总 token 预算
