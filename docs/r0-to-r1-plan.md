@@ -21,6 +21,21 @@ bd04 边界提示），新增 `test_r01_fixes.py` 与预注册协议
 dev-20 A 重校准**；独立 holdout、Android 工具链/许可证决定、R1 手机 App 代码
 仍未完成。以下计划仍是待办主线。
 
+**实施记录（2026-12-29，R1 引擎级）**：开发网关新增本地任务令牌管理接口
+（`POST /v1/task-tokens`、`GET /v1/task-tokens/current`、
+`DELETE /v1/task-tokens/{token_id}`），按 token 的模型 allowlist、TTL 和
+逐调用价格账本检查预算，超出返回 402；可用 `--require-task-tokens` 拒绝旧
+无预算 token。引擎新增 `TaskBudget` / `AttemptLease`：每次尝试只拿剩余预算，
+成本或尝试上限到达后拒绝新尝试，为 C 臂 token 轮换提供契约。测试覆盖签发/
+预算耗尽/撤销/过期/模型不允许/管理接口隔离。详见
+`docs/task-token-contract.md`。尚未完成：并发预留、App token proxy/Keystore/
+账号鉴权、正式云控制面与 DSH 编排接线。真实 DSH 负向集成测试已手动运行
+（`cargo test -p sujinn-adapters --test dsh_gateway -- --ignored`）：本地 mock
+让模型返回 `bash` 调用，DSH 记录 failed 工具结果、标记文件未生成、最终文本
+来自 mock；`tool-web`/`web-fetch-http` 仍由 patch 单元测试断言禁用。该测试
+证明固定工具面阻断原生 shell，**不证明外网访问阻断，也不证明固定工具审批
+边界**；MCP/固定工具的审批和真机隔离仍需后续验证。
+
 ## 0. 当前判断
 
 R0 的 40+8 任务、四臂、K=8 真实模型运行已经完成（1536 次，报告与原始

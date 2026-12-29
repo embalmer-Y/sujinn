@@ -29,6 +29,21 @@ pub struct UsageCall {
     pub reasoning_tokens: u64,
 }
 
+/// 网关签发的短期任务令牌元数据。原始 token 永不写入数据库，只用
+/// SHA-256 哈希关联 `gateway_usage` 中的逐次调用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskTokenRecord {
+    pub token_id: String,
+    pub task_id: String,
+    pub purpose: String,
+    pub models: Vec<String>,
+    pub budget_micros: u64,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct UsageLedger {
     conn: Arc<Mutex<Connection>>,
@@ -61,6 +76,19 @@ impl UsageLedger {
             );
             CREATE INDEX IF NOT EXISTS gateway_usage_token
                 ON gateway_usage(token_hash);
+            CREATE TABLE IF NOT EXISTS gateway_task_tokens (
+                token_hash TEXT PRIMARY KEY,
+                token_id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                models TEXT NOT NULL,
+                budget_micros INTEGER NOT NULL,
+                issued_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS gateway_task_tokens_task
+                ON gateway_task_tokens(task_id);
             "#,
         )?;
         Ok(Self {
@@ -161,6 +189,72 @@ impl UsageLedger {
             },
         )?;
         Ok(totals)
+    }
+
+    pub fn insert_task_token(&self, token_hash: &str, record: &TaskTokenRecord) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("usage ledger lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO gateway_task_tokens (
+                token_hash, token_id, task_id, purpose, models, budget_micros,
+                issued_at, expires_at, revoked_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                token_hash,
+                record.token_id,
+                record.task_id,
+                record.purpose,
+                serde_json::to_string(&record.models)?,
+                to_sql_u64(record.budget_micros),
+                record.issued_at_ms,
+                record.expires_at_ms,
+                record.revoked_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn task_token(&self, token_hash: &str) -> Result<Option<TaskTokenRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("usage ledger lock poisoned"))?;
+        let mut statement = conn.prepare(
+            "SELECT token_id, task_id, purpose, models, budget_micros,
+                    issued_at, expires_at, revoked_at
+             FROM gateway_task_tokens WHERE token_hash = ?1",
+        )?;
+        let mut rows = statement.query(params![token_hash])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let models: String = row.get(3)?;
+        Ok(Some(TaskTokenRecord {
+            token_id: row.get(0)?,
+            task_id: row.get(1)?,
+            purpose: row.get(2)?,
+            models: serde_json::from_str(&models)?,
+            budget_micros: from_sql_u64(row.get(4)?),
+            issued_at_ms: row.get(5)?,
+            expires_at_ms: row.get(6)?,
+            revoked_at_ms: row.get(7)?,
+        }))
+    }
+
+    /// 撤销指定 token_id；返回是否找到未撤销记录。
+    pub fn revoke_task_token(&self, token_id: &str, revoked_at_ms: i64) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("usage ledger lock poisoned"))?;
+        let changed = conn.execute(
+            "UPDATE gateway_task_tokens SET revoked_at = ?1
+             WHERE token_id = ?2 AND revoked_at IS NULL",
+            params![revoked_at_ms, token_id],
+        )?;
+        Ok(changed > 0)
     }
 }
 

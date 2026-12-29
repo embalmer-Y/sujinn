@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use sujinn_gateway::{GatewayConfig, GatewayState, MockToolCall, UsageLedger, router};
+use sujinn_core::cost::PriceTable;
+use sujinn_gateway::{
+    GatewayConfig, GatewayPricing, GatewayState, MockToolCall, UsageLedger, router,
+};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -23,6 +26,15 @@ struct Cli {
     /// 用量 SQLite 文件；默认 gateway-usage.db
     #[arg(long, default_value = "gateway-usage.db")]
     usage_db: PathBuf,
+    /// 可选价格表；配置后可用本地管理密钥签发带预算的短期任务令牌
+    #[arg(long)]
+    price_file: Option<PathBuf>,
+    /// 价格表中的 provider 名；任务令牌预算按该 provider 计价
+    #[arg(long, default_value = "sujinn-gateway")]
+    price_provider: String,
+    /// 拒绝未在网关登记的任务令牌（生产/E2E 模式）
+    #[arg(long)]
+    require_task_tokens: bool,
     /// mock 模式：第一次请求返回这个工具调用名（集成测试/联调用）
     #[arg(long)]
     mock_tool_name: Option<String>,
@@ -39,6 +51,20 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let ledger = UsageLedger::open(&cli.usage_db)?;
     let upstream_api_key = std::env::var("SUJINN_GATEWAY_UPSTREAM_KEY").ok();
+    let pricing = match cli.price_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)?;
+            let table: PriceTable = serde_json::from_str(&text)?;
+            Some(GatewayPricing {
+                provider: cli.price_provider,
+                table,
+            })
+        }
+        None => None,
+    };
+    let task_token_admin = std::env::var("SUJINN_GATEWAY_ADMIN_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
     let mock_tool_call = match (cli.mock_tool_name, cli.mock_tool_args) {
         (Some(name), Some(arguments)) => Some(MockToolCall {
             name,
@@ -53,6 +79,9 @@ async fn main() -> Result<()> {
             mock_reply: cli.mock_reply,
             upstream_base_url: cli.upstream_url,
             upstream_api_key,
+            task_token_admin,
+            pricing,
+            require_task_tokens: cli.require_task_tokens,
             mock_tool_call,
         },
         ledger,

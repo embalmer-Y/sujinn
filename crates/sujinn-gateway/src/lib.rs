@@ -5,30 +5,35 @@
 //! - 有 upstream 时透传 Chat Completions（含 SSE）；
 //! - 按 `Authorization: Bearer <token>` 归集用量，token 只存 SHA-256；
 //!   `/v1/usage` 给汇总，`/v1/usage/calls` 给逐次调用（含请求开始时间）。
+//! - 开发/本地模式下可按任务签发短期、带模型和预算上限的任务令牌，并在新
+//!   模型调用前检查累计模型成本；原始 token 只返回一次、库中只存哈希。
 //!
-//! 这是开发网关，不是生产云控制面：不签发/校验任务令牌、不做价格计费。
+//! 这是开发网关，不是生产云控制面：任务令牌管理接口和预算检查只用于
+//! 本地/测试；生产仍需账号鉴权、KMS、限流、撤销与账单对账。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sujinn_core::cost::{PriceTable, TokenUsage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub mod ledger;
 
-pub use ledger::{UsageCall, UsageLedger, UsageTotals};
+pub use ledger::{TaskTokenRecord, UsageCall, UsageLedger, UsageTotals};
 
 fn now_seconds() -> u64 {
     SystemTime::now()
@@ -155,9 +160,25 @@ pub struct GatewayConfig {
     pub mock_reply: String,
     pub upstream_base_url: Option<String>,
     pub upstream_api_key: Option<String>,
+    /// 任务令牌管理接口的本地开发密钥（`X-Sujinn-Admin`）。生产云控制面由
+    /// 账号/订阅与 App 的 token proxy 取代；未配置时管理接口关闭。
+    pub task_token_admin: Option<String>,
+    /// 用于估算任务令牌已花费金额的价格表。只有配置价格表的网关才允许签发
+    /// 计预算的任务令牌。
+    pub pricing: Option<GatewayPricing>,
+    /// true 时拒绝所有未在网关登记的任务令牌（生产路径）；false 兼容旧 eval
+    /// 的无预算原始 token。
+    pub require_task_tokens: bool,
     /// Mock 模式下的脚本化工具调用；第一次请求返回工具调用，看到 tool
     /// 结果后返回 `mock_reply`。仅用于开发/集成测试。
     pub mock_tool_call: Option<MockToolCall>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayPricing {
+    /// 价格表里的 provider 名称（例如 `shengsuanyun` 或 `sujinn-gateway`）。
+    pub provider: String,
+    pub table: PriceTable,
 }
 
 impl Default for GatewayConfig {
@@ -167,6 +188,9 @@ impl Default for GatewayConfig {
             mock_reply: "sujinn dev gateway mock reply".into(),
             upstream_base_url: None,
             upstream_api_key: None,
+            task_token_admin: None,
+            pricing: None,
+            require_task_tokens: false,
             mock_tool_call: None,
         }
     }
@@ -201,6 +225,101 @@ impl GatewayState {
     pub fn config(&self) -> &GatewayConfig {
         &self.config
     }
+
+    /// 累计某个任务令牌已发生的模型成本。按逐次调用时间和实际峰谷价计费，
+    /// 与 eval 的 `cost_micros` 口径一致。
+    fn spent_micros(&self, token_hash: &str) -> anyhow::Result<u64> {
+        let pricing = self
+            .config
+            .pricing
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("gateway pricing is not configured"))?;
+        let calls = self.ledger.calls(token_hash)?;
+        let mut total = 0u64;
+        for call in calls {
+            let usage = token_usage_from_buckets(
+                call.prompt_tokens,
+                call.completion_tokens,
+                call.cache_read_tokens,
+                call.reasoning_tokens,
+            );
+            let cost = pricing.table.cost_at_unix_millis(
+                &pricing.provider,
+                &call.model,
+                usage,
+                call.ts_ms,
+            )?;
+            total = total.saturating_add(cost.amount_micros);
+        }
+        Ok(total)
+    }
+
+    /// 模型调用前的任务令牌检查。返回 `Ok(None)` 表示旧的无预算 token；
+    /// `Ok(Some(record))` 表示已登记、需要按任务约束的 token。
+    fn authorize_model_call(
+        &self,
+        token: &str,
+        model: &str,
+    ) -> std::result::Result<Option<TaskTokenRecord>, Response> {
+        let token_hash = hash_token(token);
+        let record = match self.ledger.task_token(&token_hash) {
+            Ok(record) => record,
+            Err(error) => {
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("failed to read task token: {error}"),
+                ));
+            }
+        };
+        let Some(record) = record else {
+            if self.config.require_task_tokens {
+                return Err(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "task token is not registered",
+                ));
+            }
+            return Ok(None);
+        };
+        if record.revoked_at_ms.is_some() {
+            return Err(error_response(
+                StatusCode::UNAUTHORIZED,
+                "task token is revoked",
+            ));
+        }
+        if now_ms() >= record.expires_at_ms {
+            return Err(error_response(
+                StatusCode::UNAUTHORIZED,
+                "task token is expired",
+            ));
+        }
+        if !record.models.iter().any(|allowed| allowed == model) {
+            return Err(error_response_with_type(
+                StatusCode::FORBIDDEN,
+                "model_not_allowed",
+                &format!("model {model} is not allowed for this task token"),
+            ));
+        }
+        let spent = match self.spent_micros(&token_hash) {
+            Ok(spent) => spent,
+            Err(error) => {
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("failed to price task usage: {error}"),
+                ));
+            }
+        };
+        if spent >= record.budget_micros {
+            return Err(error_response_with_type(
+                StatusCode::PAYMENT_REQUIRED,
+                "budget_exhausted",
+                &format!(
+                    "task token budget exhausted: spent {spent} >= budget {} micros",
+                    record.budget_micros
+                ),
+            ));
+        }
+        Ok(Some(record))
+    }
 }
 
 pub fn router(state: GatewayState) -> Router {
@@ -210,6 +329,9 @@ pub fn router(state: GatewayState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/usage", get(usage))
         .route("/v1/usage/calls", get(usage_calls))
+        .route("/v1/task-tokens", post(mint_task_token))
+        .route("/v1/task-tokens/current", get(current_task_token))
+        .route("/v1/task-tokens/{token_id}", delete(revoke_task_token))
         .with_state(state)
 }
 
@@ -249,6 +371,226 @@ async fn usage_calls(State(state): State<GatewayState>, headers: HeaderMap) -> R
     }
 }
 
+const TASK_TOKEN_ADMIN_HEADER: &str = "x-sujinn-admin";
+const MAX_TASK_TOKEN_TTL_SECONDS: u64 = 86_400;
+const MAX_TASK_TOKEN_BUDGET_MICROS: u64 = 1_000_000_000_000;
+const MAX_TASK_TOKEN_MODELS: usize = 8;
+
+fn default_task_token_ttl_seconds() -> u64 {
+    600
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MintTaskTokenRequest {
+    pub task_id: String,
+    pub purpose: String,
+    pub models: Vec<String>,
+    pub budget_micros: u64,
+    #[serde(default = "default_task_token_ttl_seconds")]
+    pub ttl_seconds: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct MintedTaskToken {
+    /// 原始 token 只在这里返回一次；数据库仅保存 SHA-256。
+    token: String,
+    #[serde(flatten)]
+    record: TaskTokenRecord,
+}
+
+#[derive(Debug, Serialize)]
+struct TaskTokenStatus {
+    #[serde(flatten)]
+    record: TaskTokenRecord,
+    spent_micros: u64,
+    remaining_micros: u64,
+    expired: bool,
+    valid: bool,
+}
+
+fn task_token_admin_allowed(state: &GatewayState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.config.task_token_admin.as_deref() else {
+        return false;
+    };
+    headers
+        .get(TASK_TOKEN_ADMIN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|provided| provided == expected)
+}
+
+fn task_token_admin_error(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
+    if state.config.task_token_admin.is_none() {
+        return Some(error_response(
+            StatusCode::FORBIDDEN,
+            "task token admin is not configured",
+        ));
+    }
+    if !task_token_admin_allowed(state, headers) {
+        return Some(error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid task token admin credential",
+        ));
+    }
+    None
+}
+
+async fn mint_task_token(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<MintTaskTokenRequest>,
+) -> Response {
+    if let Some(response) = task_token_admin_error(&state, &headers) {
+        return response;
+    }
+    let Some(pricing) = state.config.pricing.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway pricing is not configured; metered task tokens are unavailable",
+        );
+    };
+    let task_id = request.task_id.trim().to_string();
+    let purpose = request.purpose.trim().to_string();
+    if task_id.is_empty() || task_id.chars().count() > 128 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "task_id must be 1..=128 characters",
+        );
+    }
+    if purpose.is_empty() || purpose.chars().count() > 64 {
+        return error_response(StatusCode::BAD_REQUEST, "purpose must be 1..=64 characters");
+    }
+    if request.budget_micros == 0 || request.budget_micros > MAX_TASK_TOKEN_BUDGET_MICROS {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "budget_micros must be positive and below the gateway limit",
+        );
+    }
+    if request.ttl_seconds == 0 || request.ttl_seconds > MAX_TASK_TOKEN_TTL_SECONDS {
+        return error_response(StatusCode::BAD_REQUEST, "ttl_seconds must be 1..=86400");
+    }
+    if request.models.is_empty() || request.models.len() > MAX_TASK_TOKEN_MODELS {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "models must contain 1..=8 model names",
+        );
+    }
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for model in request.models {
+        let model = model.trim().to_string();
+        if model.is_empty() || model.chars().count() > 128 {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "model name must be 1..=128 characters",
+            );
+        }
+        if pricing.table.price_for(&pricing.provider, &model).is_err() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "no price for {}/{} in gateway price table",
+                    pricing.provider, model
+                ),
+            );
+        }
+        if seen.insert(model.clone()) {
+            models.push(model);
+        }
+    }
+
+    let token = format!(
+        "sjt_{}_{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    );
+    let token_id = format!("tok_{}", Uuid::new_v4().simple());
+    let issued_at_ms = now_ms();
+    let expires_at_ms = issued_at_ms.saturating_add(
+        i64::try_from(request.ttl_seconds.saturating_mul(1000)).unwrap_or(i64::MAX),
+    );
+    let record = TaskTokenRecord {
+        token_id: token_id.clone(),
+        task_id,
+        purpose,
+        models,
+        budget_micros: request.budget_micros,
+        issued_at_ms,
+        expires_at_ms,
+        revoked_at_ms: None,
+    };
+    if let Err(error) = state.ledger.insert_task_token(&hash_token(&token), &record) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("failed to store task token: {error}"),
+        );
+    }
+    (StatusCode::CREATED, Json(MintedTaskToken { token, record })).into_response()
+}
+
+async fn current_task_token(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return error_response(StatusCode::UNAUTHORIZED, "missing Bearer token");
+    };
+    let token_hash = hash_token(token);
+    let record = match state.ledger.task_token(&token_hash) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return error_response(StatusCode::NOT_FOUND, "task token is not registered");
+        }
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to read task token: {error}"),
+            );
+        }
+    };
+    let spent_micros = match state.spent_micros(&token_hash) {
+        Ok(spent) => spent,
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to price task usage: {error}"),
+            );
+        }
+    };
+    let expired = now_ms() >= record.expires_at_ms;
+    let valid = !expired && record.revoked_at_ms.is_none() && spent_micros < record.budget_micros;
+    let remaining_micros = record.budget_micros.saturating_sub(spent_micros);
+    Json(TaskTokenStatus {
+        record,
+        spent_micros,
+        remaining_micros,
+        expired,
+        valid,
+    })
+    .into_response()
+}
+
+async fn revoke_task_token(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> Response {
+    if let Some(response) = task_token_admin_error(&state, &headers) {
+        return response;
+    }
+    match state.ledger.revoke_task_token(&token_id, now_ms()) {
+        Ok(true) => Json(json!({
+            "token_id": token_id,
+            "revoked": true
+        }))
+        .into_response(),
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            "active task token not found for that token_id",
+        ),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("failed to revoke task token: {error}"),
+        ),
+    }
+}
+
 async fn chat_completions(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -262,6 +604,9 @@ async fn chat_completions(
         .and_then(Value::as_str)
         .unwrap_or(&state.config.model)
         .to_string();
+    if let Err(response) = state.authorize_model_call(&token, &model) {
+        return response;
+    }
     if let Some(base_url) = state.config.upstream_base_url.clone() {
         return proxy_chat(&state, &token, &model, &mut body, &base_url).await;
     }
@@ -548,6 +893,23 @@ fn approx_tokens(text: &str) -> u64 {
     text.chars().count() as u64 / 4 + 1
 }
 
+/// 把供应商 usage 转成 `usage.recorded` 的互斥五桶；`prompt_tokens` 含缓存
+/// 读，`completion_tokens` 含 reasoning。
+fn token_usage_from_buckets(
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cache_read_tokens: u64,
+    reasoning_tokens: u64,
+) -> TokenUsage {
+    TokenUsage::new(
+        prompt_tokens.saturating_sub(cache_read_tokens),
+        cache_read_tokens,
+        0,
+        completion_tokens.saturating_sub(reasoning_tokens),
+        reasoning_tokens,
+    )
+}
+
 pub fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     hex::encode(digest)
@@ -564,12 +926,16 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
+    error_response_with_type(status, "gateway_error", message)
+}
+
+fn error_response_with_type(status: StatusCode, kind: &str, message: &str) -> Response {
     (
         status,
         Json(json!({
             "error": {
                 "message": message,
-                "type": "gateway_error"
+                "type": kind
             }
         })),
     )
@@ -650,6 +1016,74 @@ mod tests {
         )
     }
 
+    fn task_token_price_table() -> PriceTable {
+        PriceTable {
+            id: "gateway-test".into(),
+            currency: "CNY".into(),
+            effective_from: "2026-12-29".into(),
+            schedule: None,
+            models: ["mock-model", "other-model"]
+                .into_iter()
+                .map(|model| sujinn_core::cost::ModelPrice {
+                    provider: "sujinn-gateway".into(),
+                    model: model.into(),
+                    model_version: None,
+                    input_uncached_micros_per_million_tokens: 1_000_000,
+                    cache_read_micros_per_million_tokens: 0,
+                    cache_write_micros_per_million_tokens: 0,
+                    output_micros_per_million_tokens: 1_000_000,
+                    reasoning_micros_per_million_tokens: 0,
+                    time_of_day: None,
+                    service_tier: None,
+                    notes: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn token_gateway(require_task_tokens: bool) -> (GatewayState, UsageLedger) {
+        let ledger = UsageLedger::open_in_memory().unwrap();
+        let state = GatewayState::new(
+            GatewayConfig {
+                model: "mock-model".into(),
+                mock_reply: "mock answer".into(),
+                task_token_admin: Some("admin-secret".into()),
+                pricing: Some(GatewayPricing {
+                    provider: "sujinn-gateway".into(),
+                    table: task_token_price_table(),
+                }),
+                require_task_tokens,
+                ..GatewayConfig::default()
+            },
+            ledger.clone(),
+        )
+        .unwrap();
+        (state, ledger)
+    }
+
+    async fn mint_token(
+        client: &reqwest::Client,
+        address: SocketAddr,
+        budget_micros: u64,
+        models: &[&str],
+    ) -> Value {
+        let response = client
+            .post(format!("http://{address}/v1/task-tokens"))
+            .header(TASK_TOKEN_ADMIN_HEADER, "admin-secret")
+            .json(&json!({
+                "task_id": "task-1",
+                "purpose": "task",
+                "models": models,
+                "budget_micros": budget_micros,
+                "ttl_seconds": 300
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json().await.unwrap()
+    }
+
     #[tokio::test]
     async fn mock_gateway_records_usage_and_supports_streaming() {
         let dir = tempfile::tempdir().unwrap();
@@ -721,6 +1155,158 @@ mod tests {
         assert_eq!(
             calls.iter().map(|call| call.total_tokens).sum::<u64>(),
             usage.total_tokens
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn task_token_budget_rejects_new_model_calls() {
+        let (state, _ledger) = token_gateway(false);
+        let (address, server) = serve(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let minted = mint_token(&client, address, 1, &["mock-model"]).await;
+        let token = minted["token"].as_str().unwrap().to_string();
+        assert_eq!(minted["task_id"], "task-1");
+        assert_eq!(minted["budget_micros"], 1);
+        assert!(
+            minted["expires_at_ms"].as_i64().unwrap() > minted["issued_at_ms"].as_i64().unwrap()
+        );
+
+        let call = |token: String| {
+            client
+                .post(format!("http://{address}/v1/chat/completions"))
+                .bearer_auth(token)
+                .json(&json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }))
+                .send()
+        };
+        let response = call(token.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = call(token.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "budget_exhausted");
+
+        let status = client
+            .get(format!("http://{address}/v1/task-tokens/current"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let status: Value = status.json().await.unwrap();
+        assert!(status["spent_micros"].as_u64().unwrap() > 1);
+        assert_eq!(status["remaining_micros"], 0);
+        assert_eq!(status["valid"], false);
+
+        // 逐次调用账本 × 价格表 == 任务令牌状态里的已花费金额。
+        let calls: Vec<UsageCall> = client
+            .get(format!("http://{address}/v1/usage/calls"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        let table = task_token_price_table();
+        let mut expected = 0u64;
+        for call in &calls {
+            let usage = token_usage_from_buckets(
+                call.prompt_tokens,
+                call.completion_tokens,
+                call.cache_read_tokens,
+                call.reasoning_tokens,
+            );
+            expected = expected.saturating_add(
+                table
+                    .cost_at_unix_millis("sujinn-gateway", &call.model, usage, call.ts_ms)
+                    .unwrap()
+                    .amount_micros,
+            );
+        }
+        assert_eq!(status["spent_micros"].as_u64().unwrap(), expected);
+
+        // 模型 token 不能调用管理接口。
+        let response = client
+            .post(format!("http://{address}/v1/task-tokens"))
+            .header(TASK_TOKEN_ADMIN_HEADER, &token)
+            .json(&json!({
+                "task_id": "other",
+                "purpose": "task",
+                "models": ["mock-model"],
+                "budget_micros": 100,
+                "ttl_seconds": 60
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn revoked_expired_and_unlisted_model_tokens_are_rejected() {
+        let (state, ledger) = token_gateway(true);
+        let (address, server) = serve(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let call = |token: &str| {
+            client
+                .post(format!("http://{address}/v1/chat/completions"))
+                .bearer_auth(token)
+                .json(&json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }))
+                .send()
+        };
+
+        let minted = mint_token(&client, address, 1_000_000, &["mock-model"]).await;
+        let token = minted["token"].as_str().unwrap().to_string();
+        let token_id = minted["token_id"].as_str().unwrap().to_string();
+        assert_eq!(call(&token).await.unwrap().status(), StatusCode::OK);
+        let response = client
+            .delete(format!("http://{address}/v1/task-tokens/{token_id}"))
+            .header(TASK_TOKEN_ADMIN_HEADER, "admin-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            call(&token).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let minted = mint_token(&client, address, 1_000_000, &["other-model"]).await;
+        let token = minted["token"].as_str().unwrap().to_string();
+        assert_eq!(call(&token).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let expired_token = "legacy-expired-token";
+        let record = TaskTokenRecord {
+            token_id: "tok_expired".into(),
+            task_id: "task-expired".into(),
+            purpose: "task".into(),
+            models: vec!["mock-model".into()],
+            budget_micros: 1_000_000,
+            issued_at_ms: now_ms() - 2_000,
+            expires_at_ms: now_ms() - 1,
+            revoked_at_ms: None,
+        };
+        ledger
+            .insert_task_token(&hash_token(expired_token), &record)
+            .unwrap();
+        assert_eq!(
+            call(expired_token).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // require_task_tokens=true 时旧的无预算 token 也被拒绝。
+        assert_eq!(
+            call("unknown-legacy-token").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
         );
         server.abort();
     }
