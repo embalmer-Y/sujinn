@@ -65,6 +65,19 @@ platform-tools 37.0.3、platforms android-36 与 android-37.2、build-tools
 启动成功；自动化安装/调试仍需 ARM64 `adb`。App 目前只是工具链烟测，尚无 tawcroot、ACP/IPC、
 SAF/FGS、Keystore 或业务界面。
 
+**实施记录（2026-12-30，手机内开发 dogfooding）**：安装 Ubuntu ARM64 `adb`
+34.0.4（server 启动成功，无线调试尚未由用户开启/配对）；安装官方 NDK
+`31.0.16996043`（r31-beta1，唯一提供 Linux ARM64 主机工具链的官方版本；
+NDK 28.2 稳定版只有 x86_64 Linux），并从 tawc 固定提交
+`a49a4075228f4801dadc1eee584aed33fe8ea4ce` 的 tawcroot 源码编译出
+`libtawcroot.so`（118,416 字节，aarch64 静态 ET_EXEC，无 PT_INTERP）。新增
+`runtime/tawcroot/build.sh`、`runtime/guest-hello/` 和 App smoke：
+`apps/android` 可运行 guest `/bin/hello`、启动常驻 `/bin/hold` 并停止，
+APK 已构建成功（约 32MB），**尚待真机安装验证**。许可证事实更正：tawc 源码
+MIT，完整 TAWC APK 因 `termux-extrakeys` 为 GPL-3.0；本仓库只编译 tawcroot，
+已加入 MIT 通知（`licenses/tawc-MIT.txt`）。经验与未来“用户手机内编译调试
+App”的能力映射见 `docs/mobile-android-dev.md`。
+
 ## 0. 当前判断
 
 R0 的 40+8 任务、四臂、K=8 真实模型运行已经完成（1536 次，报告与原始
@@ -150,7 +163,7 @@ R1 目标不是做完整产品，而是证明手机上的最小闭环可运行�
 tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 最小服务槽。
 
-### 2.1 工具链 preflight（2026-12-29 更新）
+### 2.1 工具链 preflight（2026-12-30 更新）
 
 已完成：
 
@@ -159,16 +172,20 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
   build-tools 36.0.0 与 37.0.0；全部 SDK 许可证已接受。
 - 最小 Kotlin + Compose App 已建在 `apps/android`，AGP 9.5.3 使用
   `linux_arm64` aapt2 成功编出 debug APK；`targetSdk=36`，`minSdk=29`。
+- Ubuntu ARM64 `adb` 34.0.4 已安装；NDK 31.0.16996043（r31-beta1，Linux
+  ARM64 主机）已安装；tawcroot 已从固定提交编译，App smoke 已包含 tawcroot
+  与 guest `/bin/hello`、`/bin/hold`，APK 已生成。
 
 仍缺：
 
-- ARM64 `adb`（自动化安装/调试）；当前 SDK 的 `adb` 与 build-tools 原生二进制
-  是 x86_64（Gradle 构建使用的 AGP arm64 aapt2 不受影响）。最小 App 已由用户
-  手动安装并启动。
-- `tawcroot` rootfs/启动包；真机冷启动、FGS、SAF、Keystore 等验证尚未做。
+- 无线调试配对（用户需在开发者选项打开无线调试）；在配对完成前仍需手动安装
+  APK。proot 内没有 USB 设备访问。
+- tawcroot smoke 的真机验证；之后需要 Ubuntu 24.04 rootfs、engine、DSH ACP、
+  FGS、SAF、Keystore 等。
 - 产品化决定：客户端/引擎已采用 AGPL-3.0-only（2026-12-30，仓库根 `LICENSE`
-  已切换），云端控制面按闭源规划；tawc GPL-3.0 组合兼容性与云账号/模型网关
-  控制面仍需确认。这些阻塞产品化，不阻塞引擎级验证。
+  已切换），云端控制面按闭源规划；tawcroot 源码 MIT（完整 TAWC APK 的 GPL
+  来自 `termux-extrakeys`），云账号/模型网关控制面仍需确认。这些阻塞
+  产品化，不阻塞引擎级验证。
 
 ### 2.2 引擎级验证（不依赖 Android SDK，可先做）
 
@@ -187,7 +204,7 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 验收：负向工具裁剪测试、token 预算拒绝测试、usage/token 账本一致性测试、
 服务槽端到端测试。全部不依赖真实厂商 key 也能跑（本地网关/mock 上游）。
 
-### 2.3 Android 最小闭包（工具链已验证，功能闭环未做）
+### 2.3 Android 最小闭包（tawcroot smoke 已构建，待真机验证；功能闭环未做）
 
 1. Kotlin/Compose 最小 App：启动/停止 tawcroot guest，用 ACP/IPC 调 engine，
    SAF 导入/导出，Keystore，FGS 通知，任务卡/审批，设备电量/热探针。
@@ -225,12 +242,14 @@ rootfs；只把适配器和契约测试放进仓库。服务槽先作为内部/�
 
 ## 5. 需要用户确认的事项
 
-1. **Android 构建环境（2026-12-29 已安装）**：JDK/Gradle/SDK 已装并验证最小
-   Compose debug APK；仍需 ARM64 `adb`/真机与 tawcroot 启动包。若后续 arm64
-   构建继续受限，再决定是否改用外部 x86_64 构建机。
+1. **Android 构建环境（2026-12-30 更新）**：JDK/Gradle/SDK/NDK 已装并验证
+   最小 APK；ARM64 adb 已安装，tawcroot 已编译，当前 smoke APK 待真机验证。
+   无线调试需用户在开发者选项开启（自动安装/logcat 依赖它）；若 proot 内
+   配对不可用，回退手动安装 APK 与 App 内日志导出。
 2. **运行时许可证（2026-12-30 已定客户端/引擎 AGPL-3.0-only）**：仓库根
-   `LICENSE` 已切换；tawc GPL-3.0 与 AGPL-3.0 的组合兼容性仍需律师确认，
-   或另选运行时路径；云端控制面按闭源规划。
+   `LICENSE` 已切换；tawcroot 源码 MIT（完整 TAWC APK 的 GPL 来自
+   `termux-extrakeys`，只编译 tawcroot），PRoot 等其他组件的许可证仍需
+   逐个核对；云端控制面按闭源规划。
 3. **R0.1 主口径（2026-12-29 已决定）**：使用总 token 预算
    （`B_tokens=40305`），缓存命中率单列；不再按峰谷货币价校准。
 4. **测试集政策**：是否同意把本轮 40+8 视为 R0 pilot，新增独立 holdout

@@ -1,0 +1,181 @@
+# 手机内 Android 开发记录（2026-12-30）
+
+> 这是 Sujinn 自己的 dogfooding 记录：在手机上构建、安装、调试 Android 应用的
+> 经验，用来准备未来“用户手机内编译调试 App”的能力。当前环境是 **DSH Go 的
+> Ubuntu 24.04 proot**，不是 Sujinn 自己的 guest；下面很多结论最终要在
+> Sujinn 的 guest 里重新验证。
+
+## 结论
+
+- 手机上可以完成 APK 构建并手动安装启动；工具链已验证到 `assembleDebug`。
+- 真正的缺口不是编译，而是**自动安装/跨 App 调试**：现在没有可用的无线调试，
+  APK 需要手动安装，logcat 也只能靠设备侧手段。
+- 当前手机内工具链的关键事实：
+  - SDK 的 Linux ARM64 官方 NDK 目前只有 `ndk;31.0.16996043`（r31-beta1）；
+    NDK 28.2 等稳定版只提供 x86_64 Linux 主机包。
+  - tawcroot 源码是 MIT；整个 TAWC APK 是 GPL-3.0 是因为它打包了
+    `termux-extrakeys`。我们只编译 tawcroot 源码，不带这些组件。
+  - 官方 SDK 的 `adb`、build-tools 原生 `aapt2`、新的 `android` CLI 是 x86_64；
+    AGP 会从 Google Maven 解析 `linux_arm64` aapt2，Ubuntu 的 ARM64 `adb` 可
+    运行并启动服务。
+
+## 当前环境（2026-12-30）
+
+- 设备/内核：Android 15，内核 `6.6.118-android15-8-...`，aarch64；Ubuntu 24.04
+  proot（DSH Go 内）。
+- 资源：根分区 479G，可用约 177–188G；内存 14GiB，可用约 3.6–5.6GiB；swap
+  15GiB。
+- JDK：OpenJDK 17.0.21.1（headless，aarch64）。
+- Gradle：9.9.4，wrapper 固定并校验 SHA-256（发行包当前走腾讯镜像）。
+- Android Gradle Plugin：9.5.3；Kotlin：2.2.10（AGP 9 内置）；Compose BOM
+  `2026.12.00`。
+- Android SDK：`/opt/android-sdk`，已装 cmdline-tools 24.0、platform-tools
+  37.0.3、platforms android-36/37.2、build-tools 36.0.0/37.0.0；全部 SDK
+  许可证已接受（`/opt/android-sdk/licenses`）。
+- Android 应用：`compileSdk=37.2`、`targetSdk=36`、`minSdk=29`。
+- NDK：31.0.16996043（r31-beta1），`/opt/android-sdk/ndk/31.0.16996043`。
+- adb：Ubuntu apt 的 ARM64 `adb 34.0.4-debian`（`/usr/bin/adb`）；adb server
+  可以启动，但目前没有已连接设备，也没有发现 mDNS 服务。
+
+实测占用：
+
+| 项目 | 占用 |
+|---|---:|
+| SDK 总计（含 NDK） | 约 2.9 GiB |
+| NDK 31 | 约 2.1 GiB |
+| platform-tools + build-tools + platforms + cmdline-tools | 约 0.8 GiB |
+| Gradle cache | 约 0.95 GiB |
+| tawc 源码缓存（固定提交） | 约 4.6 MiB |
+| 当前 debug APK | 约 32 MiB |
+
+## 已打通的流程
+
+```bash
+cd apps/android
+ANDROID_HOME=/opt/android-sdk ./gradlew --no-daemon :app:assembleDebug
+```
+
+- 首次 wrapper 下载约 1 分 46 秒；首次最小 Kotlin APK 约 51 秒；Compose
+  构建约 25 秒；增量构建约 14 秒（本机实测，取决于负载）。
+- 生成 `apps/android/app/build/outputs/apk/debug/app-debug.apk`；包名
+  `com.sujinn.app`，v2 debug 签名。
+- 用户已手动安装并启动最初的纯 Compose smoke APK。
+
+## aarch64 关键坑
+
+1. **SDK 命令行与原生工具**：`cmdline-tools/latest/bin/android`、官方
+   `platform-tools/adb`、`build-tools/*/aapt2` 是 x86_64；直接执行会
+   `Exec format error`。`sdkmanager` 是 shell 包装，最终也会调用 x86_64 CLI，
+   本机改用 Java 入口：
+   ```bash
+   java -cp '/opt/android-sdk/cmdline-tools/latest/lib/*' \
+     com.android.sdklib.tool.sdkmanager.SdkManagerCli --sdk_root=/opt/android-sdk ...
+   ```
+   （已包装成 `/usr/local/bin/sdkmanager`）。
+2. **aapt2**：Gradle 中 AGP 会从 Google Maven 拉取
+   `aapt2-9.5.3-16666295-linux_arm64.jar` 并使用其中的 aapt2，因此 APK 构建
+   不依赖 SDK build-tools 里的 x86_64 aapt2。
+3. **adb**：安装 Ubuntu 的 `adb` 包即可在 aarch64 上运行；但 proot 里没有
+   USB 设备访问，只能走无线调试。见下文。
+4. **NDK**：官方 Linux ARM64 包只有 NDK 31（r31-beta1）；其主机工具链目录是
+   `toolchains/llvm/prebuilt/linux-arm64`。上游 `tawcroot/build.sh` 把路径
+   写死为 `linux-x86_64`，所以 `runtime/tawcroot/build.sh` 用一个
+   `ndk-bridge/toolchains/llvm/prebuilt/linux-x86_64` 符号链接桥接，不改上游
+   脚本。
+5. **解压保真**：用 Python `zipfile` 解 NDK 会丢可执行位和符号链接，导致
+   `clang-23: command not found`。正式工具链 provisioning 必须保留 Unix 权限/
+   符号链接，或解压后统一恢复；本机已按 zip 元数据恢复。
+6. **主机测试限制**：`make -C tawcroot tawcroot` 的上游 Makefile 只支持
+   x86_64 主机，aarch64 主机会编译 x86_64 汇编 stub 而失败；Android 交叉编译
+   路径不受影响。
+
+## 许可证事实更正
+
+- `tawc` 项目自己的源码是 **MIT**；整个 TAWC APK 是 **GPL-3.0-only**，原因
+  是它打包了 `termux-extrakeys`（引用 GPLv3 的 `termux-shared`）。
+- 我们只使用 `tawcroot/` 源码并在 APK 里分发 `libtawcroot.so`；不编译
+  `termux-extrakeys`、不打包 TAWC 的完整 APK。tawcroot 相关 MIT 许可文本在
+  `licenses/tawc-MIT.txt`，APK 内放在
+  `assets/tawcroot-MIT.txt`。
+- Sujinn 仓库采用 AGPL-3.0-only；tawcroot 的 MIT 与此相容。
+- 这降低了之前“tawc 是 GPL-3.0、闭源不可用”的担忧；上线前仍建议律师确认
+  整体分发方案（尤其是 PRoot 等其他组件）。
+
+## 当前 tawcroot smoke
+
+- 上游固定提交：`a49a4075228f4801dadc1eee584aed33fe8ea4ce`。
+- `runtime/tawcroot/build.sh` 会拉取固定提交的 `tawcroot/` 与 `scripts/`，
+  用 NDK ARM64 编译，产物为
+  `apps/android/app/src/main/jniLibs/arm64-v8a/libtawcroot.so`。
+- 当前产物：118,416 字节，aarch64，ELF `ET_EXEC`，无 `PT_INTERP`，固定入口
+  基址 `0x2000000000`，按 16KB 页对齐构建。文件名仍是 `.so`，这是 Android
+  jniLibs 提取规则的需要；实际是可直接执行的非 PIE 程序。
+- App 打包：`packaging.jniLibs.useLegacyPackaging = true`，
+  `keepDebugSymbols += "**/libtawcroot.so"`；合并后的 manifest 会显示
+  `android:extractNativeLibs="true"`，所以运行时可从
+  `applicationInfo.nativeLibraryDir` 取得真实文件。
+- `GuestSmoke.kt` 从 assets 复制两个极小的静态 guest 程序到
+  `filesDir/rootfs/bin/`，然后启动：
+  ```text
+  <nativeLibraryDir>/libtawcroot.so -r <filesDir>/rootfs -- /bin/hello
+  ```
+  `hello` 写一行输出并退出；`hold` 循环 sleep，用来测试停止。
+- guest 二进制是我们自己的 freestanding aarch64 ELF，不依赖 libc；只在
+  `tawcroot` 内运行，不代表已经验证了 Ubuntu/glibc/engine。
+- 当前 smoke APK 已构建成功（32MB，含 tawcroot/guest 资产）；**尚未在真机
+  安装测试**，这是下一步。
+
+## 无线调试（待用户侧开启）
+
+Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图：
+
+1. 在手机上进入 设置 → 关于手机，连续点“版本号”开启开发者选项。
+2. 进入 开发者选项 → 无线调试，打开；点“使用配对码配对设备”，记下配对码和
+   “IP 地址和端口”。连接时用的是无线调试页面上的“IP 地址和端口”，通常和
+   配对端口不同。
+3. 在本环境执行：
+   ```bash
+   adb pair <IP>:<配对端口>
+   # 输入配对码
+   adb connect <IP>:<连接端口>
+   adb devices
+   ```
+   也可以先试 `adb mdns services` 看能否发现 `_adb-tls-connect._tcp`。
+4. 配对成功后，可验证 `adb install -r app-debug.apk`、`adb logcat`、
+   `adb exec-out screencap -p`。
+
+系统不允许普通 App 静默启用无线调试或静默安装；这必须是用户主动开启的
+“开发模式”。如果配对在 proot 内失败，回退到手动安装 APK，并在 App 内做日志
+导出。
+
+## 对未来 Sujinn“手机内编译调试”的输入
+
+1. **工具链 provisioning**：需要版本清单、SHA-256、许可证接受、磁盘/内存
+   检查、按主机架构选择 JDK/SDK/NDK/Gradle/aapt2；不能假设 Linux 主机是
+   x86_64。当前 SDK 原生工具和稳定 NDK 的 ARM64 缺口要在产品层解决（候选：
+   等待稳定 ARM64 NDK、提供自带 sysroot 的构建服务、或使用外部构建机）。
+2. **构建服务**：Gradle heap、超时、日志、缓存、FGS 保活、温升/电量；APK
+   构建成功不等于任务成功，还要有可回退的失败日志和产物校验。
+3. **调试服务**：无线 adb 是当前唯一现实的跨 App logcat/安装通道；产品必须
+   明确“需要用户开启无线调试”，不能承诺完全无感。至少要验证
+   `adb install -r`、`adb shell am start`、`adb logcat`、截图，并且每次安装
+   有用户确认或授权记录。
+4. **安全边界**：开发能力是任意代码执行/网络/安装，应作为可选服务槽或独立
+   workspace，默认关闭，按任务授权；不能让默认固定工具路径或 Sujinn 长期
+   密钥暴露在 guest 中。
+5. **许可证/再分发**：JDK/SDK/Gradle/NDK 不直接随 APK 分发；由用户在现场
+   接受 SDK 许可再从官方源下载、校验。tawcroot 的 MIT 文本要随二进制保留。
+6. **数据与基准**：把“在手机内从零准备工具链→构建→安装→启动→看日志”记为
+   可重复基准，记录耗时、磁盘、内存、失败点。
+
+## 下一步
+
+1. 用户在真机上安装当前 smoke APK，点击“运行 guest hello”，确认输出
+   `guest boot ok: tawcroot works` 和 `exit=0`；再试“启动常驻 guest”和
+   “停止 guest”。
+2. 若 tawcroot smoke 通过，继续搭 Ubuntu 24.04 最小 rootfs、engine
+   （sujinnd）和 App ↔ engine 的本地 IPC。
+3. 并行开启无线调试并验证 adb 自动安装/logcat；失败则保留手动安装和 App
+   内日志导出。
+4. 在 Sujinn 自己的 guest 里重做工具链 provisioning 和构建闭环，作为后续
+   “App 开发”可选服务的技术验证；当前阶段不把它产品化。

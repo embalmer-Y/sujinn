@@ -1,7 +1,14 @@
 # Sujinn Android App
 
-这是 R1 的最小 Android 工程，目前只用于验证本机工具链并显示一行 `Sujinn R1`
-文本；还没有 tawcroot、ACP/IPC、SAF、FGS、权限审批或真实任务界面。
+这是 R1 的最小 Android 工程。当前用于验证手机内工具链，以及 **tawcroot 在
+App 内启动 guest** 的 smoke；还没有 engine、ACP/IPC、SAF、FGS、权限审批或
+真实任务界面。
+
+当前界面：
+
+- “运行 guest hello”：启动 guest 里的 `/bin/hello`，显示输出和退出码
+- “启动常驻 guest”/“停止 guest”：启动 `/bin/hold` 后停止，用于生命周期
+  测试
 
 ## 构建
 
@@ -13,6 +20,7 @@
 - Android SDK Platform 37.2、Build-Tools 37.0.0
 - Kotlin 2.2.10（AGP 9 内置 Kotlin）与 Compose BOM 2026.12.00
 - `compileSdk=37.2`、`targetSdk=36`、`minSdk=29`
+- Android NDK 31.0.16996043（r31-beta1，Linux ARM64 主机包）
 
 在仓库根目录执行：
 
@@ -32,7 +40,24 @@ apps/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 本机已验证 APK 生成、包名 `com.sujinn.app`、minSdk 29、targetSdk 36 和 v2 debug
-签名。用户已在真机手动安装并启动成功（2026-12-29）；尚未接入业务功能。
+签名。用户已在真机手动安装并启动过最初的纯 Compose smoke（2026-12-29）；
+当前含 tawcroot 的 smoke APK 尚待真机安装验证。
+
+## tawcroot 与 guest 资产
+
+- `app/src/main/jniLibs/arm64-v8a/libtawcroot.so`：从 tawc 固定提交
+  `a49a4075228f4801dadc1eee584aed33fe8ea4ce` 的 tawcroot 源码编译；
+  它是 ET_EXEC，却按 `.so` 命名以通过 Android jniLib 提取。许可证见
+  `THIRD_PARTY_NOTICES.md` 与 `licenses/tawc-MIT.txt`。
+- `app/src/main/assets/rootfs/bin/{hello,hold}`：仓库自有的 freestanding
+  aarch64 guest 程序，不依赖 libc。
+- 重新生成：
+  ```bash
+  runtime/tawcroot/build.sh
+  runtime/guest-hello/build.sh
+  ```
+  前者需要 NDK 和网络拉取固定提交；产物已在本仓库，所以普通 APK 构建不需要
+  重新运行它们。
 
 ## aarch64 环境注意事项
 
@@ -41,5 +66,6 @@ CLI 是 x86_64 二进制；在 aarch64 主机上直接运行会报 `Exec format 
 Gradle 构建本身使用 AGP 从 Google Maven 解析的 `linux_arm64` aapt2，因此
 `assembleDebug` 已通过。`sdkmanager` 通过
 `com.android.sdklib.tool.sdkmanager.SdkManagerCli` 的 Java 入口工作（本机
-`/usr/local/bin/sdkmanager` 包装脚本）。真机调试需要另配 ARM64 `adb` 或使用
-外部设备；不要把当前 SDK 里的 x86_64 `adb` 当作可用工具。
+`/usr/local/bin/sdkmanager` 包装脚本）。真机调试已安装 Ubuntu ARM64 `adb`
+（`/usr/bin/adb`）；USB 在 proot 内不可用，需要无线调试。完整记录见
+[docs/mobile-android-dev.md](../../docs/mobile-android-dev.md)。
