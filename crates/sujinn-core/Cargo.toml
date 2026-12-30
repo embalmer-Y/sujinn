@@ -3,6 +3,7 @@ name = "sujinn-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 的领域与存储层：路径、数据库、事件日志、消息"
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "sujinn-server"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 服务端 sujinnd"
 
 [[bin]]

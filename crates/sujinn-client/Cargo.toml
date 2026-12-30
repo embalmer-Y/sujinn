@@ -3,6 +3,7 @@ name = "sujinn-client"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 的 RPC 客户端库"
 
 [dependencies]

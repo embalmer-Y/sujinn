@@ -3,6 +3,7 @@ name = "sujinn-gateway"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 开发模型网关：OpenAI 兼容 mock/proxy + 按任务令牌的用量账本"
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "sujinn-cli"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 客户端命令行"
 
 [[bin]]

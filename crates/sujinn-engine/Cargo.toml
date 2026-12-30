@@ -3,6 +3,7 @@ name = "sujinn-engine"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 引擎：模板与任务协议（从 server 逐步迁入）"
 
 [dependencies]

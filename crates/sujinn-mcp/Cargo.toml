@@ -3,6 +3,7 @@ name = "sujinn-mcp"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 给主 Bot 用的 MCP 服务器（stdio）：管理 Bot、任务与子任务"
 
 [[bin]]

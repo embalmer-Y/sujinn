@@ -3,6 +3,7 @@ name = "sujinn-services"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn 可选 CLI 服务：签名目录、官方源下载、校验、服务槽安装"
 
 [dependencies]

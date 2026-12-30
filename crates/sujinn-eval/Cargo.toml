@@ -3,6 +3,7 @@ name = "sujinn-eval"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "sujinn R0 评测：运行集、四臂、成本指标与报告"
 
 [dependencies]

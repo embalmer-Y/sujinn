@@ -128,3 +128,13 @@ sqlite3 "$SUJINN_HOME/sujinn.db" "INSERT OR REPLACE INTO settings (key,value,upd
 - `budget.task_tokens` 用完会暂停任务；`budget.daily_tokens` 用完会停止派发新子任务并周期性提醒。`limits.stall_warn_secs`（默认 1200）发 `stall.warning`，`limits.stall_kill_secs`（默认 3600）取消 worker 并走失败重试。
 - 密钥：`sujinnd secret set NAME` 把值写到 `$SUJINN_HOME/secrets/NAME`（目录 700、文件 600）；也可以在启动 sujinnd 时用 `SUJINN_<NAME>`（内置回退只认 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`、`MEMORY_EMBEDDING_API_KEY`）。密钥只注入 Lead/worker/记忆整合子进程，不进入 sujinnd 自己的环境；`secrets.status` 只返回是否设置和来源。
 - 部署见 [deploy/README.md](deploy/README.md)：systemd 单元在 `deploy/sujinnd.service`，Docker 构建在 `Dockerfile`。Docker 镜像不含 DSH，需要时自行安装；当前版本没有检测沙箱后端，`worker.permission_fallback` 和 `notify.webhook` 还没实现。
+
+## 许可证
+
+本项目以 **GNU Affero General Public License v3.0**（SPDX：`AGPL-3.0-only`）授权，
+全文见 [LICENSE](LICENSE)。Copyright (C) 2026 embalmer-Y。
+
+第三方组件、参考资料和外部 CLI 服务保留各自许可证；仓库内 `licenses/` 下的
+文件以及各依赖的许可声明不因本项目许可证而改变。若后续随 App/rootfs 分发
+`tawcroot`（GPL-3.0），其组合兼容性仍需单独做法律确认。云端控制面按闭源规划，
+不包含本仓库的 AGPL 代码。
