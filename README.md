@@ -8,7 +8,7 @@
 
 **v2 R1 Android 工具链进展（2026-12-29）**：本机已安装 OpenJDK 17、Gradle 9.9.4 和 Android SDK（cmdline-tools 24.0、platform-tools 37.0.3、platforms android-36/37.2、build-tools 36.0.0/37.0.0），并按用户授权接受全部 SDK 许可证。已创建 `apps/android` 最小 Kotlin + Compose 工程（`compileSdk 37.2`、`targetSdk 36`、`minSdk 29`、AGP 9.5.3、Compose BOM 2026.12.00），用 AGP 从 Google Maven 解析的 `linux_arm64` aapt2 成功编译出 `app-debug.apk`（约 32MB，com.sujinn.app，v2 debug 签名）；**用户已在本机真机手动安装并启动成功**。官方 SDK 的 Linux `adb` 和 build-tools 原生二进制仍是 x86_64；自动化安装/调试仍需 ARM64 `adb`，app 目前只是工具链烟测，不含 tawcroot、ACP/IPC、SAF/FGS 或业务 UI。
 
-**v2 R1 手机内开发进展（2026-12-30）**：已安装 Ubuntu ARM64 `adb` 34.0.4（adb server 可启动，无线调试待用户开启）；官方 Linux ARM64 NDK 目前只有 `ndk;31.0.16996043`（r31-beta1），已用它编译出 tawcroot 生产二进制（118,416 字节，aarch64 静态 ET_EXEC，固定入口基址 `0x2000000000`）。App 新增 `libtawcroot.so` 和两个自有 guest 测试程序（`/bin/hello`、`/bin/hold`），最小 smoke 界面可运行 hello、启动常驻 guest 并停止；APK 已构建成功（约 32MB），**尚待真机安装验证**。许可证事实更正：tawc 源码是 MIT，完整 TAWC APK 才因打包 `termux-extrakeys` 为 GPL-3.0；本仓库只编译 tawcroot，已加入 MIT 通知。手机内开发经验与未来产品能力映射见 [docs/mobile-android-dev.md](docs/mobile-android-dev.md)。
+**v2 R1 手机内开发进展（2026-12-30）**：已安装 Ubuntu ARM64 `adb` 34.0.4（adb server 可启动；首次无线配对因配对端口已关闭而失败，待新的配对会话）；官方 Linux ARM64 NDK 目前只有 `ndk;31.0.16996043`（r31-beta1），已用它编译出 tawcroot 生产二进制（118,416 字节，aarch64 静态 ET_EXEC，固定入口基址 `0x2000000000`）。App 新增 `libtawcroot.so` 和两个自有 guest 测试程序（`/bin/hello`、`/bin/hold`），最小 smoke 界面可运行 hello、启动常驻 guest 并停止；APK 已构建成功（约 32MB），**用户已安装并报告 App 正常工作（2026-12-30）**。许可证事实更正：tawc 源码是 MIT，完整 TAWC APK 才因打包 `termux-extrakeys` 为 GPL-3.0；本仓库只编译 tawcroot，已加入 MIT 通知。手机内开发经验与未来产品能力映射见 [docs/mobile-android-dev.md](docs/mobile-android-dev.md)。
 
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 

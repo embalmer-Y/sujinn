@@ -122,8 +122,9 @@ ANDROID_HOME=/opt/android-sdk ./gradlew --no-daemon :app:assembleDebug
   `hello` 写一行输出并退出；`hold` 循环 sleep，用来测试停止。
 - guest 二进制是我们自己的 freestanding aarch64 ELF，不依赖 libc；只在
   `tawcroot` 内运行，不代表已经验证了 Ubuntu/glibc/engine。
-- 当前 smoke APK 已构建成功（32MB，含 tawcroot/guest 资产）；**尚未在真机
-  安装测试**，这是下一步。
+- 当前 smoke APK 已构建成功（32MB，含 tawcroot/guest 资产）；用户已安装并
+  报告 App 正常工作（2026-12-30）。还需补录精确输出与停止行为；下一步继续
+  Ubuntu rootfs/engine。
 
 ## 无线调试（待用户侧开启）
 
@@ -148,6 +149,12 @@ Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图�
 “开发模式”。如果配对在 proot 内失败，回退到手动安装 APK，并在 App 内做日志
 导出。
 
+首次尝试（2026-12-30，用户提供的配对码 `185137`、`172.30.84.26:44163`）失败：
+`adb pair` 返回 `Unable to start pairing client`，从本环境探测该端口为
+`Connection refused`。本环境自身地址也包含 `172.30.84.26`，说明不是跨网段
+问题，最可能是配对窗口已关闭或配对端口过期。下一次需要用户在配对窗口保持
+打开时提供新配对码/配对端口，并最好同时提供主“无线调试”页的连接端口。
+
 ## 对未来 Sujinn“手机内编译调试”的输入
 
 1. **工具链 provisioning**：需要版本清单、SHA-256、许可证接受、磁盘/内存
@@ -170,10 +177,10 @@ Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图�
 
 ## 下一步
 
-1. 用户在真机上安装当前 smoke APK，点击“运行 guest hello”，确认输出
-   `guest boot ok: tawcroot works` 和 `exit=0`；再试“启动常驻 guest”和
-   “停止 guest”。
-2. 若 tawcroot smoke 通过，继续搭 Ubuntu 24.04 最小 rootfs、engine
+1. 用户在真机上安装当前 smoke APK，并报告 App 正常工作（2026-12-30）；
+   需补录“运行 guest hello”的输出/退出码，以及“启动常驻 guest”和“停止
+   guest”的实际结果。
+2. 继续搭 Ubuntu 24.04 最小 rootfs、engine
    （sujinnd）和 App ↔ engine 的本地 IPC。
 3. 并行开启无线调试并验证 adb 自动安装/logcat；失败则保留手动安装和 App
    内日志导出。

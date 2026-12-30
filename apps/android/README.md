@@ -41,7 +41,7 @@ apps/android/app/build/outputs/apk/debug/app-debug.apk
 
 本机已验证 APK 生成、包名 `com.sujinn.app`、minSdk 29、targetSdk 36 和 v2 debug
 签名。用户已在真机手动安装并启动过最初的纯 Compose smoke（2026-12-29）；
-当前含 tawcroot 的 smoke APK 尚待真机安装验证。
+用户已安装当前含 tawcroot 的 smoke APK，并报告 App 正常工作（2026-12-30）。
 
 ## tawcroot 与 guest 资产
 

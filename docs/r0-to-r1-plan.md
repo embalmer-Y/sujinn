@@ -73,7 +73,8 @@ NDK 28.2 稳定版只有 x86_64 Linux），并从 tawc 固定提交
 `libtawcroot.so`（118,416 字节，aarch64 静态 ET_EXEC，无 PT_INTERP）。新增
 `runtime/tawcroot/build.sh`、`runtime/guest-hello/` 和 App smoke：
 `apps/android` 可运行 guest `/bin/hello`、启动常驻 `/bin/hold` 并停止，
-APK 已构建成功（约 32MB），**尚待真机安装验证**。许可证事实更正：tawc 源码
+APK 已构建成功（约 32MB），**用户已安装并报告 App 正常工作（2026-12-30）**；
+首次无线 adb 配对因配对端口已关闭而失败，待新的配对会话。许可证事实更正：tawc 源码
 MIT，完整 TAWC APK 因 `termux-extrakeys` 为 GPL-3.0；本仓库只编译 tawcroot，
 已加入 MIT 通知（`licenses/tawc-MIT.txt`）。经验与未来“用户手机内编译调试
 App”的能力映射见 `docs/mobile-android-dev.md`。
@@ -180,8 +181,8 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 
 - 无线调试配对（用户需在开发者选项打开无线调试）；在配对完成前仍需手动安装
   APK。proot 内没有 USB 设备访问。
-- tawcroot smoke 的真机验证；之后需要 Ubuntu 24.04 rootfs、engine、DSH ACP、
-  FGS、SAF、Keystore 等。
+- tawcroot smoke 已由用户报告正常（需补录精确输出/停止行为）；之后需要
+  Ubuntu 24.04 rootfs、engine、DSH ACP、FGS、SAF、Keystore 等。
 - 产品化决定：客户端/引擎已采用 AGPL-3.0-only（2026-12-30，仓库根 `LICENSE`
   已切换），云端控制面按闭源规划；tawcroot 源码 MIT（完整 TAWC APK 的 GPL
   来自 `termux-extrakeys`），云账号/模型网关控制面仍需确认。这些阻塞
@@ -204,7 +205,7 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 验收：负向工具裁剪测试、token 预算拒绝测试、usage/token 账本一致性测试、
 服务槽端到端测试。全部不依赖真实厂商 key 也能跑（本地网关/mock 上游）。
 
-### 2.3 Android 最小闭包（tawcroot smoke 已构建，待真机验证；功能闭环未做）
+### 2.3 Android 最小闭包（tawcroot smoke 已由用户报告正常；功能闭环未做）
 
 1. Kotlin/Compose 最小 App：启动/停止 tawcroot guest，用 ACP/IPC 调 engine，
    SAF 导入/导出，Keystore，FGS 通知，任务卡/审批，设备电量/热探针。
@@ -243,9 +244,9 @@ rootfs；只把适配器和契约测试放进仓库。服务槽先作为内部/�
 ## 5. 需要用户确认的事项
 
 1. **Android 构建环境（2026-12-30 更新）**：JDK/Gradle/SDK/NDK 已装并验证
-   最小 APK；ARM64 adb 已安装，tawcroot 已编译，当前 smoke APK 待真机验证。
-   无线调试需用户在开发者选项开启（自动安装/logcat 依赖它）；若 proot 内
-   配对不可用，回退手动安装 APK 与 App 内日志导出。
+   最小 APK；ARM64 adb 已安装，tawcroot 已编译；当前 smoke APK 由用户安装并
+   报告正常。无线调试仍需新的配对会话（自动安装/logcat 依赖它）；若 proot
+   内配对不可用，回退手动安装 APK 与 App 内日志导出。
 2. **运行时许可证（2026-12-30 已定客户端/引擎 AGPL-3.0-only）**：仓库根
    `LICENSE` 已切换；tawcroot 源码 MIT（完整 TAWC APK 的 GPL 来自
    `termux-extrakeys`，只编译 tawcroot），PRoot 等其他组件的许可证仍需
