@@ -118,10 +118,12 @@ CLI 发送聊天，DSH ACP 经本地 mock 网关返回 `sujinn dev gateway mock 
 签发一个令牌，Worker 每次尝试按剩余预算签发短期令牌并结算/撤销；任务预算耗尽
 会暂停任务，修复了暂停时子任务卡在 running 的问题。宿主验证 Worker 通过固定
 工具写出 `done.txt`（任务 done，attempt tokens=5689）；预算=1 时 paused/
-interrupted。App 从 0.5.0 起新增任务面板（OkHttp WebSocket/JSON-RPC）。
+interrupted。App 从 0.5.0 起新增任务面板（OkHttp WebSocket/JSON-RPC），
+0.5.4 加入任务计划审批（默认 `approval.policy=plan`，App 调用
+`approvals.resolve`）。
 真机阶段补齐了 rootfs 的 git、App 的 `INTERNET` 权限（Android 17 下缺权限会
 以 `socket failed: EPERM` 拒绝 loopback），并修复暂停时子任务卡在 running。
-App 0.5.3 在真机自动完成创建/验收并显示交付物（token 结算 5706）；
+App 0.5.4 在真机自动完成创建→计划审批→执行→验收并显示交付物（token 结算 5706）；
 `verify-engine.sh` 与 `verify-worker-task.sh` 均 PASS。门禁见
 `docs/r1-worker-task-gate.md`。
 
@@ -231,7 +233,7 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 - R1-B1 DSH ACP 通过（2026-12-31）：engine 选择 DSH 0.3.0-rc.2；本地 mock
   网关下完成 `chat.send` → DSH ACP → 回复，`sujinn-mcp` 已启动；无真实模型费用。
 - R1-B2 通过（2026-12-31）：Worker 固定工具任务闭环、任务令牌签发/结算/
-  撤销、预算耗尽暂停；App 0.5.3 任务面板在真机创建、验收并显示交付物；
+  撤销、预算耗尽暂停；App 0.5.4 任务面板在真机创建、审批计划、验收并显示交付物；
   engine 与 worker 门禁回归通过。
 
 仍缺：
@@ -240,8 +242,8 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
   该机 `adb shell input tap` 被 `INJECT_EVENTS` 拦截，UI 自动化需要 App
   测试入口、instrumentation 或手机操控。MIUI 对 `adb install` 需要手机确认，
   App 可能需手动安装。
-- 之后需要 Worker 固定工具/MCP 任务闭环、真实任务 token 预算、FGS、SAF、
-  Keystore 等；rootfs 还需要打包/签名/更新流程，不能只依赖 adb 注入。
+- 剩余产品化项：App 原生 token proxy/Keystore、云端模型网关、FGS、SAF 等；
+  rootfs 还需要打包/签名/更新流程，不能只依赖 adb 注入。
 - 产品化决定：客户端/引擎已采用 AGPL-3.0-only（2026-12-30，仓库根 `LICENSE`
   已切换），云端控制面按闭源规划；tawcroot 源码 MIT（完整 TAWC APK 的 GPL
   来自 `termux-extrakeys`），云账号/模型网关控制面仍需确认。这些阻塞
@@ -264,7 +266,7 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 验收：负向工具裁剪测试、token 预算拒绝测试、usage/token 账本一致性测试、
 服务槽端到端测试。全部不依赖真实厂商 key 也能跑（本地网关/mock 上游）。
 
-### 2.3 Android 最小闭包（tawcroot + engine boot 已通过；功能闭环未做）
+### 2.3 Android 最小闭包（tawcroot + engine boot + DSH/固定工具任务已通过；产品化未完）
 
 1. Kotlin/Compose 最小 App：启动/停止 tawcroot guest，用 ACP/IPC 调 engine，
    SAF 导入/导出，Keystore，FGS 通知，任务卡/审批，设备电量/热探针。
@@ -296,8 +298,9 @@ engine 选择 DSH lead、配置本地 mock provider、通过 `chat.send` 完成 
 
 通过标准与证据见 [R1-B2 门禁](r1-worker-task-gate.md)。**2026-12-31 已通过**：
 Worker 只能用固定 MCP 工具完成 `done.txt` 文件任务，网关强制任务令牌并按
-token 预算拒绝，engine 结算/撤销任务令牌；App 0.5.3 任务面板在真机创建、
-验收并显示交付物；`verify-engine.sh` 与 `verify-worker-task.sh` 回归通过。
+token 预算拒绝，engine 结算/撤销任务令牌；App 0.5.4 任务面板在真机完成创建、
+计划审批、执行、验收并显示交付物；`verify-engine.sh` 与
+`verify-worker-task.sh` 回归通过。
 之后每次 Worker/预算/任务 UI 相关改动都要回跑本门禁。
 
 ### 2.4 第二后端/服务线 spike（工具链和后端抽象就绪后）

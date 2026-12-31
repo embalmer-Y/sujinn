@@ -79,8 +79,8 @@ ws.send(JSON.stringify({
 await hello;
 console.log('connected');
 
-await request('settings.set', { key: 'approval.policy', value: 'auto' }, true);
-console.log('approval.policy=auto');
+await request('settings.set', { key: 'approval.policy', value: 'plan' }, true);
+console.log('approval.policy=plan');
 const bot = await request('bots.create', {
   name: `WorkerGate-${Date.now()}`,
   role: '文件任务 Worker',
@@ -107,6 +107,22 @@ const created = await request('tasks.create', {
 }, true);
 const taskId = created.task.id;
 console.log('task', taskId, 'status', created.task.status);
+
+const approval = created.approval;
+if (!approval) {
+  console.error('FAIL: expected a task_plan approval for policy=plan');
+  ws.close();
+  process.exit(1);
+}
+console.log('plan approval', approval.id);
+const resolved = await request('approvals.resolve', {
+  approval_id: approval.id,
+  approved: true,
+}, true);
+console.log('plan approved', JSON.stringify({
+  approval: resolved.approval?.status,
+  task: resolved.task?.status,
+}));
 
 let detail = created;
 let awaitingReview = false;

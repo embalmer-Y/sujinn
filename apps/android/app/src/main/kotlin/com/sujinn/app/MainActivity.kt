@@ -62,6 +62,8 @@ class MainActivity : ComponentActivity() {
     private var taskBusy by mutableStateOf(false)
     private var taskId by mutableStateOf<String?>(null)
     private var subtaskId by mutableStateOf<String?>(null)
+    private var approvalId by mutableStateOf<String?>(null)
+    private var taskCanApprove by mutableStateOf(false)
     private var autoAcceptAfterReview = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -147,6 +149,12 @@ class MainActivity : ComponentActivity() {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = ::runExampleTask, enabled = !taskBusy) {
                                 Text("运行示例任务")
+                            }
+                            Button(
+                                onClick = ::approvePlan,
+                                enabled = !taskBusy && taskCanApprove,
+                            ) {
+                                Text("批准计划")
                             }
                             Button(
                                 onClick = ::acceptTask,
@@ -328,6 +336,8 @@ class MainActivity : ComponentActivity() {
         if (taskBusy) return
         taskBusy = true
         taskCanAccept = false
+        taskCanApprove = false
+        approvalId = null
         taskPhase = "连接 engine..."
         taskDetail = ""
         taskResult = ""
@@ -344,7 +354,7 @@ class MainActivity : ComponentActivity() {
                 client.connect()
                 client.request(
                     "settings.set",
-                    JSONObject().put("key", "approval.policy").put("value", "auto"),
+                    JSONObject().put("key", "approval.policy").put("value", "plan"),
                     idempotent = true,
                 )
                 val bot = client.request(
@@ -393,6 +403,98 @@ class MainActivity : ComponentActivity() {
                 taskId = currentTaskId
                 subtaskId = currentSubtaskId
                 Log.i(TAG, "task created: $currentTaskId")
+                val approval = created.optJSONObject("approval")
+                if (approval != null) {
+                    approvalId = approval.getString("id")
+                    Log.i(TAG, "plan approval created: $approvalId")
+                    mainHandler.post {
+                        taskCanApprove = true
+                        taskPhase = "等待审批计划"
+                        taskDetail = "审批: ${approval.optString("title")}\n目标: $goal\n批准后 Worker 才会开始执行。"
+                        taskBusy = false
+                        if (autoAcceptAfterReview) {
+                            mainHandler.postDelayed({ approvePlan() }, 250)
+                        }
+                    }
+                } else {
+                    var awaitingReview = false
+                    for (i in 1..120) {
+                        val detail = client.request(
+                            "tasks.get",
+                            JSONObject().put("task_id", currentTaskId),
+                        )
+                        val taskStatus = detail.getJSONObject("task").getString("status")
+                        val sub = detail.getJSONArray("subtasks").getJSONObject(0)
+                        val subStatus = sub.getString("status")
+                        val result = sub.optString("result")
+                        val error = sub.optString("last_error")
+                        mainHandler.post {
+                            taskPhase = "任务 $taskStatus / 子任务 $subStatus"
+                            taskDetail = buildString {
+                                append("目标: $goal\n")
+                                append("验收: 工作区存在 done.txt\n")
+                                if (result.isNotEmpty()) append("Worker 结果: $result\n")
+                                if (error.isNotEmpty()) append("错误: $error\n")
+                            }
+                            taskResult = result
+                        }
+                        if (subStatus == "awaiting_review") {
+                            awaitingReview = true
+                            break
+                        }
+                        if (taskStatus in setOf("done", "failed", "cancelled", "interrupted", "paused") ||
+                            subStatus in setOf("failed", "cancelled", "interrupted")
+                        ) {
+                            break
+                        }
+                        Thread.sleep(1000)
+                    }
+                    mainHandler.post {
+                        taskCanAccept = awaitingReview
+                        taskBusy = false
+                        if (awaitingReview && autoAcceptAfterReview) {
+                            autoAcceptAfterReview = false
+                            mainHandler.postDelayed({ acceptTask() }, 250)
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "task flow failed", e)
+                mainHandler.post {
+                    taskPhase = "任务失败"
+                    taskDetail = e.toString()
+                    taskBusy = false
+                }
+            } finally {
+                client?.close()
+            }
+        }.start()
+    }
+
+    private fun approvePlan() {
+        val currentApprovalId = approvalId ?: return
+        val currentTaskId = taskId ?: return
+        if (taskBusy) return
+        taskBusy = true
+        taskCanApprove = false
+        taskPhase = "批准计划中..."
+        Thread {
+            var client: EngineClient? = null
+            try {
+                val metadata = engineMetadata()
+                client = EngineClient(
+                    metadata.getInt("port"),
+                    metadata.getString("auth_token"),
+                )
+                client.connect()
+                client.request(
+                    "approvals.resolve",
+                    JSONObject()
+                        .put("approval_id", currentApprovalId)
+                        .put("approved", true),
+                    idempotent = true,
+                )
+                Log.i(TAG, "plan approved: $currentApprovalId")
                 var awaitingReview = false
                 for (i in 1..120) {
                     val detail = client.request(
@@ -407,7 +509,7 @@ class MainActivity : ComponentActivity() {
                     mainHandler.post {
                         taskPhase = "任务 $taskStatus / 子任务 $subStatus"
                         taskDetail = buildString {
-                            append("目标: $goal\n")
+                            append("计划已批准\n")
                             append("验收: 工作区存在 done.txt\n")
                             if (result.isNotEmpty()) append("Worker 结果: $result\n")
                             if (error.isNotEmpty()) append("错误: $error\n")
@@ -434,9 +536,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             } catch (e: Throwable) {
-                Log.e(TAG, "task flow failed", e)
+                Log.e(TAG, "approve plan failed", e)
                 mainHandler.post {
-                    taskPhase = "任务失败"
+                    taskPhase = "审批失败"
                     taskDetail = e.toString()
                     taskBusy = false
                 }
