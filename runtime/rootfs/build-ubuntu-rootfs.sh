@@ -49,10 +49,16 @@ MCP="$REPO_DIR/target/release/sujinn-mcp"
 if [ ! -x "$MCP" ]; then
     (cd "$REPO_DIR" && cargo build --release -p sujinn-mcp)
 fi
+GATEWAY="$REPO_DIR/target/release/sujinn-gateway"
+if [ ! -x "$GATEWAY" ]; then
+    (cd "$REPO_DIR" && cargo build --release -p sujinn-gateway)
+fi
 
 mkdir -p "$ROOTFS/opt/sujinn/bin" "$ROOTFS/var/lib/sujinn" \
     "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp"
-install -m 755 "$BIN" "$ROOTFS/opt/sujinn/bin/sujinnd"
+install -m 755 "$BIN" "$ROOTFS/opt/sujinn/bin/sujinnd.real"
+install -m 755 "$REPO_DIR/runtime/rootfs/start-sujinnd.sh" "$ROOTFS/opt/sujinn/bin/sujinnd"
+install -m 755 "$GATEWAY" "$ROOTFS/opt/sujinn/bin/sujinn-gateway"
 
 # Ubuntu base does not include ca-certificates. reqwest (used by the engine)
 # refuses to construct its client without system roots, so put a CA bundle
@@ -60,7 +66,33 @@ install -m 755 "$BIN" "$ROOTFS/opt/sujinn/bin/sujinnd"
 # ca-certificates package instead of copying this host file.
 CA_BUNDLE="${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
 if [ -f "$CA_BUNDLE" ]; then
-    install -D -m 644 "$CA_BUNDLE" "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
+install -D -m 644 "$CA_BUNDLE" "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
+fi
+
+# DSH is a Node application. The current development phone already has pinned
+# Node 24.22.3 and DSH 0.3.0-rc.2 under /opt; copy them into the guest rootfs
+# for the DSH-lead experiment. Product rootfs provisioning must install pinned,
+# checksummed releases instead of copying host directories.
+NODE_DIR="${NODE_DIR:-/opt/node}"
+DSH_DIR="${DSH_DIR:-/opt/dsh}"
+if [ -d "$NODE_DIR" ]; then
+    rm -rf "$ROOTFS/opt/node"
+    cp -a "$NODE_DIR" "$ROOTFS/opt/node"
+fi
+if [ -d "$DSH_DIR" ]; then
+    rm -rf "$ROOTFS/opt/dsh"
+    cp -a "$DSH_DIR" "$ROOTFS/opt/dsh"
+fi
+if [ -f /usr/local/bin/dsh ]; then
+    install -D -m 755 /usr/local/bin/dsh "$ROOTFS/usr/local/bin/dsh"
+fi
+if [ -e /usr/local/bin/node ]; then
+    cp -a /usr/local/bin/node "$ROOTFS/usr/local/bin/node"
+fi
+if [ -d /root/.dsh/profiles/acp ]; then
+    mkdir -p "$ROOTFS/root/.dsh/profiles"
+    rm -rf "$ROOTFS/root/.dsh/profiles/acp"
+    cp -a /root/.dsh/profiles/acp "$ROOTFS/root/.dsh/profiles/acp"
 fi
 
 # Companion used by the DSH lead later; also silences the lead's missing-MCP

@@ -1,5 +1,9 @@
 # R1-A 阶段门禁：Engine boot
 
+> 后续 R1-B1 已把 Node/DSH/本地 mock 网关加入 rootfs，rootfs 大小和启动
+> wrapper 见 [R1-B1 门禁](r1-dsh-acp-gate.md)。本页保留 R1-A 阶段的验收记录；
+> `runtime/rootfs/verify-engine.sh` 仍是回归门禁。
+
 - 日期：2026-12-31（Asia/Shanghai）
 - 状态：**PASS**（真机）
 - 设备：Xiaomi 15（`24129PN74C`），Android 17
@@ -99,10 +103,12 @@ runtime/rootfs/verify-engine.sh
 adb shell am force-stop com.sujinn.app
 ```
 
-## 下一阶段（R1-B）
+## 后续（R1-B）
 
-1. 在 guest 内接入 DSH ACP（Node 24.22.3、DSH MIT），替换 `--lead stub`；模型
-   调用通过本地/开发网关任务令牌，不把长期 API Key 放进 guest。
+R1-B1（DSH ACP + 本地 mock 网关）已于 2026-12-31 通过，见
+[R1-B1 门禁](r1-dsh-acp-gate.md)。仍待办：
+
+1. Worker 固定工具/MCP 任务闭环、任务令牌预算和 App 任务 UI。
 2. 接通 `sujinn-mcp` 与固定工具，完成一个文件任务的审批/验收/交付。
 3. 把 rootfs 变为 App 可验证安装/更新的包（版本槽、SHA-256、回滚），增加
    FGS、SAF、Keystore 和任务令牌代理。

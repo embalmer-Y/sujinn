@@ -101,6 +101,17 @@ tawcroot 启动 `sujinnd` 并输出 `sujinnd_ready`；经 `adb forward` 验证
 资产/签名包；DSH ACP、固定工具和 token proxy 属于下一阶段。验收标准与证据
 见 `docs/r1-engine-boot-gate.md`。
 
+**实施记录（2026-12-31，R1-B1 DSH ACP + mock 网关）**：rootfs 增加 Node
+24.22.3、DSH 0.3.0-rc.2、DSH `acp` profile、`sujinn-gateway` 和开发期启动
+wrapper；App 0.4.0 以 `--lead dsh` 启动 engine。真机日志确认
+`configured a DSH provider from environment` 和
+`lead backend: dsh version=Some("0.3.0-rc.2")`；通过 `adb forward` + `sujinn`
+CLI 发送聊天，DSH ACP 经本地 mock 网关返回 `sujinn dev gateway mock reply`，
+`sujinn-mcp` 被启动，无真实付费模型调用。当前 rootfs 约 261MB tar、App 内解包
+约 859MB。wrapper 和 dummy gateway key 仅开发期使用；固定工具/MCP 任务闭环、
+任务令牌预算、FGS/SAF 与 rootfs 打包仍待办。门禁见
+`docs/r1-dsh-acp-gate.md`。
+
 ## 0. 当前判断
 
 R0 的 40+8 任务、四臂、K=8 真实模型运行已经完成（1536 次，报告与原始
@@ -204,14 +215,17 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 - R1-A engine boot 通过（2026-12-31）：Ubuntu 24.04.5 rootfs + release
   `sujinnd` 在 guest 内启动，`sujinnd_ready`、`/api/health`、`/api/ready`
   和进程存活全部验证。
+- R1-B1 DSH ACP 通过（2026-12-31）：engine 选择 DSH 0.3.0-rc.2；本地 mock
+  网关下完成 `chat.send` → DSH ACP → 回复，`sujinn-mcp` 已启动；无真实模型费用。
 
 仍缺：
 
-- 无线调试每次仍需用户开启/保持配对窗口（设备重启或连接端口变化后需要重连）；
+- 无线调试需保持开启；连接端口变化后需用户提供当前端口（配对只需首次）。
   该机 `adb shell input tap` 被 `INJECT_EVENTS` 拦截，UI 自动化需要 App
-  测试入口、instrumentation 或手机操控。
-- 之后需要 DSH ACP、固定工具/MCP、任务 token proxy、FGS、SAF、Keystore 等；
-  rootfs 还需要打包/签名/更新流程，不能只依赖 adb 注入。
+  测试入口、instrumentation 或手机操控。MIUI 对 `adb install` 需要手机确认，
+  App 可能需手动安装。
+- 之后需要 Worker 固定工具/MCP 任务闭环、真实任务 token 预算、FGS、SAF、
+  Keystore 等；rootfs 还需要打包/签名/更新流程，不能只依赖 adb 注入。
 - 产品化决定：客户端/引擎已采用 AGPL-3.0-only（2026-12-30，仓库根 `LICENSE`
   已切换），云端控制面按闭源规划；tawcroot 源码 MIT（完整 TAWC APK 的 GPL
   来自 `termux-extrakeys`），云账号/模型网关控制面仍需确认。这些阻塞
@@ -254,6 +268,13 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 `/api/health` 与 `/api/ready` 通过、`sujinnd` 进程存活。**2026-12-31 已通过**
 （`--lead stub`；DSH ACP/工具闭环是下一阶段）。之后每次环境/启动相关改动都要
 回跑 `runtime/rootfs/verify-engine.sh`，除非明确记录例外。
+
+### 2.3.2 阶段门禁：R1-B1 DSH ACP + 本地 mock 网关
+
+通过标准与证据见 [R1-B1 DSH ACP 门禁](r1-dsh-acp-gate.md)。本阶段要求：
+engine 选择 DSH lead、配置本地 mock provider、通过 `chat.send` 完成 DSH ACP
+一轮回复、启动 `sujinn-mcp`，且不调用真实付费模型。**2026-12-31 已通过**。
+后续每次 DSH/provider/rootfs 相关改动都要回跑 engine 门禁和本页的聊天门禁。
 
 ### 2.4 第二后端/服务线 spike（工具链和后端抽象就绪后）
 

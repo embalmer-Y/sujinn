@@ -9,7 +9,8 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sujinn_adapters::{
-    Adapters, AgentAdapter, DshAdapter, McpServerConfig, PermissionDecider, StubAdapter,
+    Adapters, AgentAdapter, DshAdapter, DshProviderConfig, McpServerConfig, PermissionDecider,
+    StubAdapter,
 };
 use sujinn_core::memory::Memory;
 use sujinn_core::{AuthStore, Db, EventLog, InstanceLock, Paths, Secrets};
@@ -206,7 +207,17 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
     }
     let decider: Arc<dyn PermissionDecider> =
         Arc::new(policy::PolicyDecider::new(db.clone(), approvals.clone()));
-    let dsh: Arc<dyn AgentAdapter> = Arc::new(DshAdapter::new(paths.run_dir.join("acp"), decider));
+    let mut dsh_impl = DshAdapter::new(paths.run_dir.join("acp"), decider);
+    if let Some(provider) = dsh_provider_from_env() {
+        tracing::info!(
+            provider = %provider.provider,
+            model = %provider.model,
+            base_url = %provider.base_url,
+            "configured a DSH provider from environment"
+        );
+        dsh_impl = dsh_impl.with_provider(provider);
+    }
+    let dsh: Arc<dyn AgentAdapter> = Arc::new(dsh_impl);
     let stub: Arc<dyn AgentAdapter> = Arc::new(StubAdapter);
     let lead_adapter: Arc<dyn AgentAdapter> = match lead_backend.as_str() {
         "stub" => stub.clone(),
@@ -390,6 +401,31 @@ fn lead_mcp_config(paths: &Paths, agent_token: &str) -> Option<McpServerConfig> 
         command: command.display().to_string(),
         args: vec![],
         env,
+    })
+}
+
+/// Optional DSH model provider override, injected into each DSH launch patch.
+///
+/// This is intentionally environment-based for the R1 local-gateway spike;
+/// the long-lived API key never goes into the patch, only the env var name.
+fn dsh_provider_from_env() -> Option<DshProviderConfig> {
+    let base_url = std::env::var("SUJINN_DSH_GATEWAY_URL").ok()?;
+    let base_url = base_url.trim().to_string();
+    if base_url.is_empty() {
+        return None;
+    }
+    let provider = std::env::var("SUJINN_DSH_GATEWAY_PROVIDER")
+        .unwrap_or_else(|_| "sujinn-gateway".to_string());
+    let model =
+        std::env::var("SUJINN_DSH_GATEWAY_MODEL").unwrap_or_else(|_| "sujinn-dev".to_string());
+    let api_key_env = std::env::var("SUJINN_DSH_GATEWAY_API_KEY_ENV")
+        .unwrap_or_else(|_| "SUJINN_GATEWAY_KEY".to_string());
+    Some(DshProviderConfig {
+        provider,
+        base_url,
+        model,
+        api_key_env,
+        display_name: None,
     })
 }
 

@@ -12,7 +12,9 @@
 
 **v2 R1 手机内验证（2026-12-31）**：无线调试配对/连接成功（Xiaomi 15，Android 17）；用 ARM64 `adb` 覆盖安装当前 `0.2.3`（versionCode 5），`adb install -r`、`adb logcat`、`adb shell am start`、`uiautomator dump` 均可用。因为该机 `adb shell input tap` 被 `INJECT_EVENTS` 拦截，App 增加仅供调试的 `autorun_hello`/`autorun_hold` intent extra；自动验证结果：hello 输出 `guest boot ok: tawcroot works` 且 `exit=0`，hold 停止退出码 143，无崩溃；修复了停止时 `InterruptedIOException` 被误报为启动失败的问题。完整记录见 [docs/mobile-android-dev.md](docs/mobile-android-dev.md)。
 
-**v2 R1-A 阶段门禁（2026-12-31）：Engine boot PASS**：App 通过 tawcroot 启动 Ubuntu 24.04.5 arm64 rootfs，guest 内 `sujinnd`（`--lead stub`）就绪并输出 `sujinnd_ready`；App 界面显示 `engine 就绪`。经 `adb forward` 验证 `/api/health`（`status=ok`）和 `/api/ready`（`ready`）均返回 200，真机进程列表可见 `sujinnd`，无崩溃。rootfs 目前经 adb 推入 App 私有目录（约 43MB tar，App 内解包约 142MB，含 `sujinn-mcp`），`runtime/rootfs/verify-engine.sh` 可重复门禁。验收标准、证据与下一阶段（DSH ACP/MCP/FGS）见 [docs/r1-engine-boot-gate.md](docs/r1-engine-boot-gate.md)。
+**v2 R1-A 阶段门禁（2026-12-31）：Engine boot PASS**：App 通过 tawcroot 启动 Ubuntu 24.04.5 arm64 rootfs，guest 内 `sujinnd`（`--lead stub`）就绪并输出 `sujinnd_ready`；App 界面显示 `engine 就绪`。经 `adb forward` 验证 `/api/health`（`status=ok`）和 `/api/ready`（`ready`）均返回 200，真机进程列表可见 `sujinnd`，无崩溃。R1-A 阶段 rootfs 经 adb 推入 App 私有目录（当时约 43MB tar、解包约 142MB，含 `sujinn-mcp`；R1-B1 后增至约 261MB tar/859MB），`runtime/rootfs/verify-engine.sh` 可重复门禁。验收标准、证据与下一阶段见 [docs/r1-engine-boot-gate.md](docs/r1-engine-boot-gate.md)。
+
+**v2 R1-B1 阶段门禁（2026-12-31）：DSH ACP + 本地 mock 网关 PASS**：App `0.4.0` 启动含 Node 24.22.3、DSH 0.3.0-rc.2 和 ACP profile 的 Ubuntu rootfs；engine 日志确认 DSH provider 配置和 `lead backend: dsh version=Some("0.3.0-rc.2")`。经 adb forward 用 `sujinn` CLI 发送聊天，DSH ACP 经本地 mock 网关返回 `sujinn dev gateway mock reply`，`sujinn-mcp` 被启动，无崩溃，未使用真实模型 API key。当前通过开发期 wrapper 启动本地网关并写入 dummy key，产品必须替换为云端网关/任务令牌；固定工具/MCP 任务闭环、预算、FGS/SAF 与 rootfs 打包仍待办。验收标准与证据见 [docs/r1-dsh-acp-gate.md](docs/r1-dsh-acp-gate.md)。
 
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 
@@ -143,5 +145,7 @@ sqlite3 "$SUJINN_HOME/sujinn.db" "INSERT OR REPLACE INTO settings (key,value,upd
 第三方组件、参考资料和外部 CLI 服务保留各自许可证；仓库内 `licenses/` 下的
 文件以及各依赖的许可声明不因本项目许可证而改变。tawcroot 源码是 MIT（完整
 TAWC APK 因打包 `termux-extrakeys` 而为 GPL-3.0，本仓库只编译 tawcroot）；
-随 APK 分发时需保留其 MIT 文本（已放在 `licenses/tawc-MIT.txt`）。PRoot 等其他
-组件的许可证仍需逐个核对。云端控制面按闭源规划，不包含本仓库的 AGPL 代码。
+随 APK 分发时需保留其 MIT 文本（已放在 `licenses/tawc-MIT.txt`）。rootfs 还包含
+Node 24.22.3 和 DSH 0.3.0-rc.2（MIT），许可证文本在
+`licenses/node-LICENSE.txt` 和 `licenses/dsh-MIT.txt`。PRoot 等其他组件的许可证
+仍需逐个核对。云端控制面按闭源规划，不包含本仓库的 AGPL 代码。

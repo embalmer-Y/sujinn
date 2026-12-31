@@ -46,6 +46,9 @@ apps/android/app/build/outputs/apk/debug/app-debug.apk
 guest hello（`exit=0`）和 hold 的停止流程（退出码 143）。
 随后安装 `0.3.0`（versionCode 6），增加 Ubuntu 24.04 rootfs 中的
 `sujinnd` 启动入口，R1-A engine boot 门禁通过。
+2026-12-31 手动安装 `0.4.0`（versionCode 7），lead 切换为 DSH；真机验证
+`lead backend: dsh 0.3.0-rc.2`，并通过本地 mock 网关完成一次 DSH ACP 聊天，
+R1-B1 门禁通过。
 
 ## 自动化验证（调试入口）
 
@@ -61,9 +64,9 @@ adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_engine true
 - `autorun_hello` 自动运行 `/bin/hello` 并写 `SujinnSmoke` logcat；
 - `autorun_hold` 自动启动 `/bin/hold`，4 秒后调用停止流程。
 - `autorun_engine` 在 `files/rootfs-ubuntu` 中通过 tawcroot 启动
-  `/opt/sujinn/bin/sujinnd`（`--lead stub`，127.0.0.1:8787），并写
+  `/opt/sujinn/bin/sujinnd`（`--lead dsh`，127.0.0.1:8787），并写
   `SujinnSmoke` logcat；配合 `runtime/rootfs/verify-engine.sh` 做 R1-A
-  门禁验证。
+  回归。rootfs 的启动 wrapper 还会启动本地 mock 网关（127.0.0.1:8788）。
 
 这不是正式交互入口；正常产品路径仍应使用受控 UI 或明确授权的测试接口。
 
@@ -80,9 +83,11 @@ runtime/rootfs/verify-engine.sh
 ```
 
 R1-A 门禁已于 2026-12-31 在 Xiaomi 15 / Android 17 上通过；`sujinnd` 启动后
-`/api/health`、`/api/ready` 返回 200，界面显示 `engine 就绪`。详见
-`docs/r1-engine-boot-gate.md`。当前 `sujinnd` 使用 `--lead stub`，DSH ACP 和
-固定工具闭环属于下一阶段。
+`/api/health`、`/api/ready` 返回 200，界面显示 `engine 就绪`。R1-B1 也已通过：
+rootfs 包含 Node/DSH、ACP profile 和本地 mock 网关，engine 选择 DSH lead，
+经 `sujinn` CLI 聊天返回 `sujinn dev gateway mock reply`。详见
+`docs/r1-engine-boot-gate.md` 和 `docs/r1-dsh-acp-gate.md`。当前 wrapper/dummy
+gateway key 仅用于本地开发；固定工具/MCP 任务闭环与真实任务令牌尚未接入。
 
 ## tawcroot 与 guest 资产
 

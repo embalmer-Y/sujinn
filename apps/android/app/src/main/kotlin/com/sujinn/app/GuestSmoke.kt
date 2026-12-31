@@ -98,9 +98,10 @@ object GuestSmoke {
             "HOME=/root",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LANG=C.UTF-8",
+            "SUJINN_DSH_BIN=/usr/local/bin/dsh",
             "/bin/bash",
             "-lc",
-            "exec /opt/sujinn/bin/sujinnd --home /var/lib/sujinn serve --lead stub --bind 127.0.0.1 --port 8787",
+            "exec /opt/sujinn/bin/sujinnd --home /var/lib/sujinn serve --lead dsh --bind 127.0.0.1 --port 8787",
         )
         pb.directory(File(rootfs, "root"))
         pb.redirectErrorStream(true)
