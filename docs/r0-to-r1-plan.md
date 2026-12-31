@@ -79,6 +79,17 @@ MIT，完整 TAWC APK 因 `termux-extrakeys` 为 GPL-3.0；本仓库只编译 ta
 已加入 MIT 通知（`licenses/tawc-MIT.txt`）。经验与未来“用户手机内编译调试
 App”的能力映射见 `docs/mobile-android-dev.md`。
 
+**实施记录（2026-12-31，无线 adb 与 smoke 验证）**：用户先发“开始”并保持
+配对窗口打开；助手通过 DSH 手机操控读屏取得当次配对码/端口，执行
+`adb pair` 成功，随后读取无线调试主页的连接端口并 `adb connect`；设备为
+Xiaomi 15（Android 17）。无线 `adb install -r` 成功安装 App 0.2.3
+（versionCode 5）；`adb logcat`、`adb shell am start`、`uiautomator dump`
+可用。该机 `adb shell input tap` 被 `INJECT_EVENTS` 拦截，因此新增仅供
+调试的 `autorun_hello`/`autorun_hold` intent extra 做自动验证：hello 输出
+`guest boot ok: tawcroot works`、`exit=0`；hold 启动后停止，退出码 143，
+无崩溃。修复了停止时 `InterruptedIOException` 被误报为“启动失败”的问题。
+配对码/端口为当次动态信息，未写入仓库。
+
 ## 0. 当前判断
 
 R0 的 40+8 任务、四臂、K=8 真实模型运行已经完成（1536 次，报告与原始
@@ -176,13 +187,16 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 - Ubuntu ARM64 `adb` 34.0.4 已安装；NDK 31.0.16996043（r31-beta1，Linux
   ARM64 主机）已安装；tawcroot 已从固定提交编译，App smoke 已包含 tawcroot
   与 guest `/bin/hello`、`/bin/hold`，APK 已生成。
+- 无线调试配对/连接成功（2026-12-31，Xiaomi 15 / Android 17）；
+  `adb install -r`、`adb logcat`、`am start`、`uiautomator dump` 可用；
+  guest hello/hold 已通过 adb 自动验证。
 
 仍缺：
 
-- 无线调试配对（用户需在开发者选项打开无线调试）；在配对完成前仍需手动安装
-  APK。proot 内没有 USB 设备访问。
-- tawcroot smoke 已由用户报告正常（需补录精确输出/停止行为）；之后需要
-  Ubuntu 24.04 rootfs、engine、DSH ACP、FGS、SAF、Keystore 等。
+- 无线调试每次仍需用户开启/保持配对窗口（设备重启或连接端口变化后需要重连）；
+  该机 `adb shell input tap` 被 `INJECT_EVENTS` 拦截，UI 自动化需要 App
+  测试入口、instrumentation 或手机操控。
+- 之后需要 Ubuntu 24.04 rootfs、engine、DSH ACP、FGS、SAF、Keystore 等。
 - 产品化决定：客户端/引擎已采用 AGPL-3.0-only（2026-12-30，仓库根 `LICENSE`
   已切换），云端控制面按闭源规划；tawcroot 源码 MIT（完整 TAWC APK 的 GPL
   来自 `termux-extrakeys`），云账号/模型网关控制面仍需确认。这些阻塞
@@ -205,7 +219,7 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 验收：负向工具裁剪测试、token 预算拒绝测试、usage/token 账本一致性测试、
 服务槽端到端测试。全部不依赖真实厂商 key 也能跑（本地网关/mock 上游）。
 
-### 2.3 Android 最小闭包（tawcroot smoke 已由用户报告正常；功能闭环未做）
+### 2.3 Android 最小闭包（tawcroot smoke 已通过 adb 验证；功能闭环未做）
 
 1. Kotlin/Compose 最小 App：启动/停止 tawcroot guest，用 ACP/IPC 调 engine，
    SAF 导入/导出，Keystore，FGS 通知，任务卡/审批，设备电量/热探针。
@@ -243,10 +257,10 @@ rootfs；只把适配器和契约测试放进仓库。服务槽先作为内部/�
 
 ## 5. 需要用户确认的事项
 
-1. **Android 构建环境（2026-12-30 更新）**：JDK/Gradle/SDK/NDK 已装并验证
-   最小 APK；ARM64 adb 已安装，tawcroot 已编译；当前 smoke APK 由用户安装并
-   报告正常。无线调试仍需新的配对会话（自动安装/logcat 依赖它）；若 proot
-   内配对不可用，回退手动安装 APK 与 App 内日志导出。
+1. **Android 构建环境（2026-12-31 更新）**：JDK/Gradle/SDK/NDK 已装并验证
+   最小 APK；ARM64 adb、无线调试、tawcroot 和 guest smoke 已通过；后续仍需
+   用户保持无线调试开启（每次端口变化可能需重连）。若无线链路不可用，回退
+   手动安装 APK 与 App 内日志导出。
 2. **运行时许可证（2026-12-30 已定客户端/引擎 AGPL-3.0-only）**：仓库根
    `LICENSE` 已切换；tawcroot 源码 MIT（完整 TAWC APK 的 GPL 来自
    `termux-extrakeys`，只编译 tawcroot），PRoot 等其他组件的许可证仍需

@@ -42,6 +42,23 @@ apps/android/app/build/outputs/apk/debug/app-debug.apk
 本机已验证 APK 生成、包名 `com.sujinn.app`、minSdk 29、targetSdk 36 和 v2 debug
 签名。用户已在真机手动安装并启动过最初的纯 Compose smoke（2026-12-29）；
 用户已安装当前含 tawcroot 的 smoke APK，并报告 App 正常工作（2026-12-30）。
+2026-12-31 又通过无线 adb 安装 `0.2.3`（versionCode 5），自动验证了
+guest hello（`exit=0`）和 hold 的停止流程（退出码 143）。
+
+## 自动化验证（调试入口）
+
+本机的 Android 17 拒绝 `adb shell input tap`（缺少 `INJECT_EVENTS`），所以
+`MainActivity` 提供仅供调试的 intent extra：
+
+```bash
+adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hello true
+adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hold true
+```
+
+- `autorun_hello` 自动运行 `/bin/hello` 并写 `SujinnSmoke` logcat；
+- `autorun_hold` 自动启动 `/bin/hold`，4 秒后调用停止流程。
+
+这不是正式交互入口；正常产品路径仍应使用受控 UI 或明确授权的测试接口。
 
 ## tawcroot 与 guest 资产
 

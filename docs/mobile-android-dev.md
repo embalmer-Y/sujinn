@@ -1,4 +1,4 @@
-# 手机内 Android 开发记录（2026-12-30）
+# 手机内 Android 开发记录（2026-12-30，2026-12-31 更新）
 
 > 这是 Sujinn 自己的 dogfooding 记录：在手机上构建、安装、调试 Android 应用的
 > 经验，用来准备未来“用户手机内编译调试 App”的能力。当前环境是 **DSH Go 的
@@ -7,9 +7,11 @@
 
 ## 结论
 
-- 手机上可以完成 APK 构建并手动安装启动；工具链已验证到 `assembleDebug`。
-- 真正的缺口不是编译，而是**自动安装/跨 App 调试**：现在没有可用的无线调试，
-  APK 需要手动安装，logcat 也只能靠设备侧手段。
+- 手机上可以完成 APK 构建、无线安装、logcat、UIAutomator dump 和运行 tawcroot
+  guest；工具链已验证到 `assembleDebug`。
+- 自动安装/跨 App 调试已通过无线 adb 打通，但需要用户开启无线调试；该机
+  `adb shell input tap` 被系统拒绝，UI 交互需 App 测试入口、instrumentation
+  或手机操控。
 - 当前手机内工具链的关键事实：
   - SDK 的 Linux ARM64 官方 NDK 目前只有 `ndk;31.0.16996043`（r31-beta1）；
     NDK 28.2 等稳定版只提供 x86_64 Linux 主机包。
@@ -21,8 +23,8 @@
 
 ## 当前环境（2026-12-30）
 
-- 设备/内核：Android 15，内核 `6.6.118-android15-8-...`，aarch64；Ubuntu 24.04
-  proot（DSH Go 内）。
+- 设备：Xiaomi 15（型号 `24129PN74C`），Android 17；内核
+  `6.6.118-android15-8-...`，aarch64；Ubuntu 24.04 proot（DSH Go 内）。
 - 资源：根分区 479G，可用约 177–188G；内存 14GiB，可用约 3.6–5.6GiB；swap
   15GiB。
 - JDK：OpenJDK 17.0.21.1（headless，aarch64）。
@@ -34,8 +36,8 @@
   许可证已接受（`/opt/android-sdk/licenses`）。
 - Android 应用：`compileSdk=37.2`、`targetSdk=36`、`minSdk=29`。
 - NDK：31.0.16996043（r31-beta1），`/opt/android-sdk/ndk/31.0.16996043`。
-- adb：Ubuntu apt 的 ARM64 `adb 34.0.4-debian`（`/usr/bin/adb`）；adb server
-  可以启动，但目前没有已连接设备，也没有发现 mDNS 服务。
+- adb：Ubuntu apt 的 ARM64 `adb 34.0.4-debian`（`/usr/bin/adb`）；2026-12-31
+  已通过无线调试配对并连接，`adb devices` 显示 Xiaomi 15。
 
 实测占用：
 
@@ -60,6 +62,10 @@ ANDROID_HOME=/opt/android-sdk ./gradlew --no-daemon :app:assembleDebug
 - 生成 `apps/android/app/build/outputs/apk/debug/app-debug.apk`；包名
   `com.sujinn.app`，v2 debug 签名。
 - 用户已手动安装并启动最初的纯 Compose smoke APK。
+- 2026-12-31：无线调试配对/连接成功；`adb install -r`、`adb logcat`、
+  `adb shell am start`、`uiautomator dump` 均可用。
+- 同一台设备上 `adb shell input tap` 被系统拒绝（`INJECT_EVENTS`）；
+  自动化验证改用 App 的调试 intent extra（见下文“自动化验证”）。
 
 ## aarch64 关键坑
 
@@ -123,10 +129,37 @@ ANDROID_HOME=/opt/android-sdk ./gradlew --no-daemon :app:assembleDebug
 - guest 二进制是我们自己的 freestanding aarch64 ELF，不依赖 libc；只在
   `tawcroot` 内运行，不代表已经验证了 Ubuntu/glibc/engine。
 - 当前 smoke APK 已构建成功（32MB，含 tawcroot/guest 资产）；用户已安装并
-  报告 App 正常工作（2026-12-30）。还需补录精确输出与停止行为；下一步继续
-  Ubuntu rootfs/engine。
+  报告 App 正常工作（2026-12-30）。2026-12-31 通过无线 adb 安装当前
+  `0.2.3`（versionCode 5）并自动验证：hello 输出
+  `guest boot ok: tawcroot works` 且 `exit=0`；hold 启动后可停止，退出码
+  143，App 显示“guest 已退出”。下一步继续 Ubuntu rootfs/engine。
 
-## 无线调试（待用户侧开启）
+## 自动化验证（2026-12-31）
+
+`adb shell input tap` 在这台 Android 17 设备上返回
+`SecurityException: Injecting input events requires ... INJECT_EVENTS`，所以
+不能用 adb 点击 App 按钮。我们在 `MainActivity` 加了仅供调试的 intent extra：
+
+```bash
+adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hello true
+adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hold true
+```
+
+- `autorun_hello`：启动后自动运行 `/bin/hello`；日志 tag `SujinnSmoke`。
+- `autorun_hold`：自动启动 `/bin/hold`，4 秒后调用停止流程。
+- 验证命令：
+  ```bash
+  adb logcat -c
+  adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hello true
+  adb logcat -d -s SujinnSmoke:I '*:S'
+  adb shell uiautomator dump /sdcard/window.xml
+  ```
+- 修复了停止常驻 guest 时 `InterruptedIOException` 被误报为“启动失败”的问题；
+  现在停止会正常显示 `guest 已退出` 和退出码。
+- 上述 intent extra 只用于开发/自动化验证；正式交互仍应使用 UI 或受控测试
+  入口，不能让模型通过任意 extra 执行任务。
+
+## 无线调试（2026-12-31 已打通）
 
 Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图：
 
@@ -149,11 +182,17 @@ Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图�
 “开发模式”。如果配对在 proot 内失败，回退到手动安装 APK，并在 App 内做日志
 导出。
 
-首次尝试（2026-12-30，用户提供的配对码 `185137`、`172.30.84.26:44163`）失败：
-`adb pair` 返回 `Unable to start pairing client`，从本环境探测该端口为
-`Connection refused`。本环境自身地址也包含 `172.30.84.26`，说明不是跨网段
-问题，最可能是配对窗口已关闭或配对端口过期。下一次需要用户在配对窗口保持
-打开时提供新配对码/配对端口，并最好同时提供主“无线调试”页的连接端口。
+首次尝试（2026-12-30）失败：`adb pair` 返回
+`Unable to start pairing client`，从本环境探测配对端口为
+`Connection refused`。原因是切到 DSH 聊天后配对窗口关闭/配对端口过期。
+2026-12-31 第二次成功：用户先发“开始”，随后保持配对窗口打开；助手通过
+手机操控读屏取得当次配对码和端口，立即执行 `adb pair`，再读无线调试主页的
+连接端口并执行 `adb connect`。配对码/端口是当次动态信息，不应写入仓库或
+公开聊天。
+
+在系统设置页，DSH 手机操控只能读屏，不能点击或输入（会被“安全服务”拦截）；
+用户必须自己进入配对窗口。未来若要让 Sujinn 全自动做这件事，需要系统级
+辅助能力或 app 自身可用的入口，不能假设 adb 能注入输入事件。
 
 ## 对未来 Sujinn“手机内编译调试”的输入
 
@@ -163,10 +202,11 @@ Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图�
    等待稳定 ARM64 NDK、提供自带 sysroot 的构建服务、或使用外部构建机）。
 2. **构建服务**：Gradle heap、超时、日志、缓存、FGS 保活、温升/电量；APK
    构建成功不等于任务成功，还要有可回退的失败日志和产物校验。
-3. **调试服务**：无线 adb 是当前唯一现实的跨 App logcat/安装通道；产品必须
+3. **调试服务**：无线 adb 是当前现实可用的跨 App logcat/安装通道；产品必须
    明确“需要用户开启无线调试”，不能承诺完全无感。至少要验证
    `adb install -r`、`adb shell am start`、`adb logcat`、截图，并且每次安装
-   有用户确认或授权记录。
+   有用户确认或授权记录。该设备上 `adb shell input tap` 被 `INJECT_EVENTS`
+   拦截，UI 自动化要准备 App 测试入口、instrumentation 或手机操控方案。
 4. **安全边界**：开发能力是任意代码执行/网络/安装，应作为可选服务槽或独立
    workspace，默认关闭，按任务授权；不能让默认固定工具路径或 Sujinn 长期
    密钥暴露在 guest 中。
@@ -177,12 +217,10 @@ Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图�
 
 ## 下一步
 
-1. 用户在真机上安装当前 smoke APK，并报告 App 正常工作（2026-12-30）；
-   需补录“运行 guest hello”的输出/退出码，以及“启动常驻 guest”和“停止
-   guest”的实际结果。
-2. 继续搭 Ubuntu 24.04 最小 rootfs、engine
+1. tawcroot smoke 已通过：hello `exit=0`，hold 启动后可停止，退出码 143；
+   下一步继续搭 Ubuntu 24.04 最小 rootfs、engine
    （sujinnd）和 App ↔ engine 的本地 IPC。
-3. 并行开启无线调试并验证 adb 自动安装/logcat；失败则保留手动安装和 App
-   内日志导出。
-4. 在 Sujinn 自己的 guest 里重做工具链 provisioning 和构建闭环，作为后续
+2. 把无线 adb 安装/logcat 用于后续每轮真机验证；保持手动安装和 App 内日志
+   导出作为降级。
+3. 在 Sujinn 自己的 guest 里重做工具链 provisioning 和构建闭环，作为后续
    “App 开发”可选服务的技术验证；当前阶段不把它产品化。
