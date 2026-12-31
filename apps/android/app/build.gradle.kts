@@ -12,8 +12,8 @@ android {
         applicationId = "com.sujinn.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.5.0"
+        versionCode = 11
+        versionName = "0.5.3"
     }
 
     compileOptions {

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -61,6 +62,7 @@ class MainActivity : ComponentActivity() {
     private var taskBusy by mutableStateOf(false)
     private var taskId by mutableStateOf<String?>(null)
     private var subtaskId by mutableStateOf<String?>(null)
+    private var autoAcceptAfterReview = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,11 +84,17 @@ class MainActivity : ComponentActivity() {
                     startEngine()
                 }
                 if (intent?.getBooleanExtra("autorun_task", false) == true) {
+                    autoAcceptAfterReview =
+                        intent?.getBooleanExtra("autorun_task_accept", false) == true
                     mainHandler.postDelayed({ runExampleTask() }, 2500)
                 }
             }
             MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .safeDrawingPadding(),
+                ) {
                     Column(
                         modifier = Modifier
                             .padding(16.dp)
@@ -420,6 +428,10 @@ class MainActivity : ComponentActivity() {
                 mainHandler.post {
                     taskCanAccept = awaitingReview
                     taskBusy = false
+                    if (awaitingReview && autoAcceptAfterReview) {
+                        autoAcceptAfterReview = false
+                        mainHandler.postDelayed({ acceptTask() }, 250)
+                    }
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "task flow failed", e)

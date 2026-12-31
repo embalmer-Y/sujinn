@@ -65,6 +65,22 @@ install -m 755 "$BIN" "$ROOTFS/opt/sujinn/bin/sujinnd.real"
 install -m 755 "$REPO_DIR/runtime/rootfs/start-sujinnd.sh" "$ROOTFS/opt/sujinn/bin/sujinnd"
 install -m 755 "$GATEWAY" "$ROOTFS/opt/sujinn/bin/sujinn-gateway"
 
+# Task orchestration probes every workspace with `git rev-parse` and uses git
+# for worktrees/commits. The Ubuntu base image has no git; copy the pinned
+# development host's git (same Ubuntu 24.04/arm64 ABI) and its helpers.
+# Product rootfs provisioning must install a verified git package instead.
+if [ -x /usr/bin/git ]; then
+    install -D -m 755 /usr/bin/git "$ROOTFS/usr/bin/git"
+    if [ -d /usr/lib/git-core ]; then
+        rm -rf "$ROOTFS/usr/lib/git-core"
+        cp -a /usr/lib/git-core "$ROOTFS/usr/lib/git-core"
+    fi
+    if [ -d /usr/share/git-core ]; then
+        rm -rf "$ROOTFS/usr/share/git-core"
+        cp -a /usr/share/git-core "$ROOTFS/usr/share/git-core"
+    fi
+fi
+
 # Ubuntu base does not include ca-certificates. reqwest (used by the engine)
 # refuses to construct its client without system roots, so put a CA bundle
 # in the image. A release rootfs builder (mmdebstrap) should install the

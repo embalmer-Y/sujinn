@@ -1,7 +1,7 @@
 # R1-B2 阶段门禁：固定工具任务闭环 + 任务令牌预算 + App 任务面板
 
 - 日期：2026-12-31（Asia/Shanghai）
-- 状态：**宿主端 PASS；真机端待 ADB 重连后验证**
+- 状态：**宿主端 PASS；真机端 PASS（2026-12-31，Android 17 / App 0.5.3）**
 - 目标：把 R1 从“能聊天”推进到“Worker 只能用固定工具完成一个文件任务”，
   并为每次 Worker 尝试签发真实的网关任务令牌；App 提供最小任务面板。
 
@@ -26,10 +26,15 @@
    - 预算耗尽时暂停任务；Worker 失败时若任务已被暂停/取消，子任务和 attempt
      会收尾为 interrupted（修复了之前可能卡在 running 的问题）。
 3. **App 任务面板**
-   - App `0.5.0` 新增 `EngineClient`（OkHttp WebSocket + JSON-RPC）和任务面板：
+   - App `0.5.3` 包含 `EngineClient`（0.5.0 起新增的 OkHttp WebSocket +
+     JSON-RPC）和任务面板：
      创建 Bot/任务、轮询状态、验收、读取 `done.txt` 交付物。
    - App 读取 engine 运行元数据中的端口和运行时 token（只在内存中使用，不写
      日志），沿用现有本机 loopback RPC。
+   - Manifest 声明 `INTERNET` 并允许本地明文 loopback；没有 `INTERNET` 时
+     Android 17 会以 `socket failed: EPERM` 拒绝连接。
+   - rootfs 现在包含开发宿主复制的 git（任务创建会用 `git rev-parse` 探测
+     工作区）；没有 git 时 `tasks.create` 会返回 I/O 错误。
 
 **开发期边界**：
 
@@ -55,17 +60,21 @@
 6. 预算耗尽（`SUJINN_TASK_BUDGET_TOKENS=1`）时网关返回 402，任务变为
    `paused`、子任务 `interrupted`，不卡在 `running`。
 
-### 真机验证（待 ADB 重连）
+### 真机验证（已完成）
 
-1. 安装 App `0.5.0`，推送最新 rootfs 并启动 engine；`/api/health` 与
-   `/api/ready` 通过。
-2. 在 App 任务面板点击“运行示例任务”，出现任务/子任务状态；最终停在
-   awaiting_review。
-3. 点击“验收交付”，任务变为 done，面板显示 `done.txt` 内容。
-4. 真机日志出现 worker token 签发/结算，无真实模型费用。
-5. 重复运行 engine 门禁时回归通过。
+1. 安装 App `0.5.3`（versionCode 11），推送含 git 的 rootfs 并启动 engine；
+   `/api/health` 与 `/api/ready` 通过。
+2. App 任务面板自动流程（`autorun_task` + `autorun_task_accept`）创建 Bot 和
+   任务，等待子任务进入 awaiting_review，再调用验收；面板显示任务/子任务
+   均为 done。
+3. 面板显示交付物 `done by sujinn fixed tool`，与
+   `files/rootfs-ubuntu/var/lib/sujinn/workspace/done.txt` 一致。
+4. 真机日志出现 `minted worker task token`、`settled worker task token`
+   （本次 spent_tokens=5706，remaining_tokens=34599，valid=true）和
+   `deliverable:`；无真实模型费用。
+5. 在最终 rootfs 上重跑 `verify-engine.sh` 和 `verify-worker-task.sh`，均 PASS。
 
-## 当前证据（宿主）
+## 当前证据（宿主与真机）
 
 - Rust：`cargo test --workspace --quiet` 通过（17 + 15 + 49 + 12 等，全部
   passed，0 failed）。
@@ -84,9 +93,24 @@
   subtasks [('...', 'interrupted')]
   attempts [('interrupted', 2796, ...)]
   ```
-- App：`0.5.0`（versionCode 8）构建成功；新增 OkHttp 依赖与任务面板。
-- 最新 rootfs：约 266MB tar，包含 `sujinnd.real`、固定工具 MCP 和启用
-  `require-task-tokens` 的开发包装脚本；宿主任务门禁脚本已实际跑通。
+- App：`0.5.3`（versionCode 11）构建并安装成功；新增 OkHttp 依赖与任务面板。
+- 真机 `verify-worker-task.sh`：
+  ```text
+  state active awaiting_review
+  accepted {"subtask":"done","task":"done"}
+  final {"task":"done","subtask":"done","result":"sujinn dev gateway mock reply"}
+  deliverable: done by sujinn fixed tool
+  R1-B2 worker task gate: PASS
+  ```
+- 真机 App 任务面板日志：
+  ```text
+  task created: <task-id>
+  minted worker task token task=<task-id> budget_tokens=40305
+  settled worker task token spent_tokens=5706 remaining_tokens=34599 valid=true
+  deliverable: done by sujinn fixed tool
+  ```
+- 最新 rootfs：约 273MB tar，包含 `sujinnd.real`、固定工具 MCP、git 和启用
+  `require-task-tokens` 的开发包装脚本；engine 与任务门禁均已在真机通过。
 
 ## 复现（宿主）
 
@@ -107,9 +131,8 @@ runtime/rootfs/verify-worker-task.sh
 
 ## 下一阶段
 
-1. 真机验证本门禁，并记录 App 任务面板截图/日志。
-2. 把 App 的 engine RPC 从明文 loopback WebSocket 推进到 per-launch token、
+1. 把 App 的 engine RPC 从明文 loopback WebSocket 推进到 per-launch token、
    鉴权与任务 UI 审批；补 FGS/Keystore/SAF。
-3. 把 dump 的 rootfs mock 网关替换为云端模型网关和 App token proxy。
-4. 将 `sujinn-tools-mcp` 的文档/OCR 工具也纳入任务验收，补固定工具负向测试
+2. 把 dump 的 rootfs mock 网关替换为云端模型网关和 App token proxy。
+3. 将 `sujinn-tools-mcp` 的文档/OCR 工具也纳入任务验收，补固定工具负向测试
    （模型尝试原生 Bash/Web 必须失败）。

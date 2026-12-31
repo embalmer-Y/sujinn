@@ -51,7 +51,11 @@ guest hello（`exit=0`）和 hold 的停止流程（退出码 143）。
 R1-B1 门禁通过。
 `0.5.0`（versionCode 8）加入最小任务面板：通过 OkHttp WebSocket/JSON-RPC
 连接本机 engine，创建 Bot 和示例任务、轮询状态、验收并读取 `done.txt`。
-该版本已构建，真机验证待无线 adb 重连。
+`0.5.1` 增加自动验收调试入口；`0.5.2` 补 `INTERNET` 权限并允许本地明文
+loopback（缺权限时 Android 17 报 `socket failed: EPERM`）；`0.5.3`
+（versionCode 11）加入状态栏/导航栏安全区，避免标题被系统栏遮挡。真机验证：
+App 任务面板自动创建/验收任务，日志出现 token 签发/结算和交付物，
+`done.txt = done by sujinn fixed tool`。
 
 ## 自动化验证（调试入口）
 
@@ -63,6 +67,8 @@ adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hello true
 adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hold true
 adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_engine true
 adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_task true
+adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_engine true \
+  --ez autorun_task true --ez autorun_task_accept true
 ```
 
 - `autorun_hello` 自动运行 `/bin/hello` 并写 `SujinnSmoke` logcat；
@@ -72,10 +78,12 @@ adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_task true
   `SujinnSmoke` logcat；配合 `runtime/rootfs/verify-engine.sh` 做 R1-A
   回归。rootfs 的启动 wrapper 还会启动本地 mock 网关（127.0.0.1:8788）。
 - `autorun_task` 在 engine 启动后自动运行任务面板中的示例任务（R1-B2 联调）。
+- `autorun_task_accept` 在示例任务进入 awaiting_review 后自动调用验收，
+  用于无触摸注入环境的 UI 回归；两个 extra 需和新启动的 Activity 一起传入。
 
 这不是正式交互入口；正常产品路径仍应使用受控 UI 或明确授权的测试接口。
 
-## 任务面板（0.5.0）
+## 任务面板（0.5.3）
 
 - “运行示例任务”：连接 engine（从 rootfs 的 `run/sujinnd.json` 读取端口和
   运行时 token），创建 `AndroidWorker-*` Bot 和文件任务，轮询任务状态。
@@ -84,11 +92,14 @@ adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_task true
 - 任务面板是开发期最小界面；尚无完整对话、审批弹层、交付文件选择/导出。
 - 当前 engine 的网关/令牌路径使用 rootfs 包装脚本；生产 App 必须把 token
   proxy、Keystore 和云端鉴权接入原生控制层。
+- Manifest 声明 `INTERNET` 并设置 `usesCleartextTraffic="true"`，仅用于本地
+  loopback engine；生产路径必须去掉宽泛明文策略并改用受控传输。
 
 ## Ubuntu rootfs 与 engine
 
 当前 App 界面有“启动 engine / 停止 engine”按钮。Ubuntu 24.04 rootfs 目前
-通过 adb 推入 App 私有目录，不是 APK 资产：
+通过 adb 推入 App 私有目录，不是 APK 资产；rootfs 内置 git 供任务工作区
+探测和工作树使用：
 
 ```bash
 runtime/rootfs/build-ubuntu-rootfs.sh

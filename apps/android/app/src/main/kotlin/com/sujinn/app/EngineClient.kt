@@ -50,7 +50,7 @@ class EngineClient(
                             "client",
                             JSONObject()
                                 .put("name", "sujinn-android")
-                                .put("version", "0.5.0"),
+                                .put("version", "0.5.3"),
                         )
                         .put("capabilities", org.json.JSONArray(listOf("chat", "events.resume")))
                     webSocket.send(hello.toString())
