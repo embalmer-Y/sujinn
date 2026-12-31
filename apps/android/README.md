@@ -44,6 +44,8 @@ apps/android/app/build/outputs/apk/debug/app-debug.apk
 用户已安装当前含 tawcroot 的 smoke APK，并报告 App 正常工作（2026-12-30）。
 2026-12-31 又通过无线 adb 安装 `0.2.3`（versionCode 5），自动验证了
 guest hello（`exit=0`）和 hold 的停止流程（退出码 143）。
+随后安装 `0.3.0`（versionCode 6），增加 Ubuntu 24.04 rootfs 中的
+`sujinnd` 启动入口，R1-A engine boot 门禁通过。
 
 ## 自动化验证（调试入口）
 
@@ -53,12 +55,34 @@ guest hello（`exit=0`）和 hold 的停止流程（退出码 143）。
 ```bash
 adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hello true
 adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hold true
+adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_engine true
 ```
 
 - `autorun_hello` 自动运行 `/bin/hello` 并写 `SujinnSmoke` logcat；
 - `autorun_hold` 自动启动 `/bin/hold`，4 秒后调用停止流程。
+- `autorun_engine` 在 `files/rootfs-ubuntu` 中通过 tawcroot 启动
+  `/opt/sujinn/bin/sujinnd`（`--lead stub`，127.0.0.1:8787），并写
+  `SujinnSmoke` logcat；配合 `runtime/rootfs/verify-engine.sh` 做 R1-A
+  门禁验证。
 
 这不是正式交互入口；正常产品路径仍应使用受控 UI 或明确授权的测试接口。
+
+## Ubuntu rootfs 与 engine
+
+当前 App 界面有“启动 engine / 停止 engine”按钮。Ubuntu 24.04 rootfs 目前
+通过 adb 推入 App 私有目录，不是 APK 资产：
+
+```bash
+runtime/rootfs/build-ubuntu-rootfs.sh
+adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+runtime/rootfs/push-rootfs.sh
+runtime/rootfs/verify-engine.sh
+```
+
+R1-A 门禁已于 2026-12-31 在 Xiaomi 15 / Android 17 上通过；`sujinnd` 启动后
+`/api/health`、`/api/ready` 返回 200，界面显示 `engine 就绪`。详见
+`docs/r1-engine-boot-gate.md`。当前 `sujinnd` 使用 `--lead stub`，DSH ACP 和
+固定工具闭环属于下一阶段。
 
 ## tawcroot 与 guest 资产
 

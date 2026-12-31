@@ -70,4 +70,44 @@ object GuestSmoke {
     }
 
     fun startHold(context: Context): Process = command(context, "/bin/hold").start()
+
+    fun engineRootfs(context: Context): File = File(context.filesDir, "rootfs-ubuntu")
+
+    fun startEngine(context: Context): Process {
+        val rootfs = engineRootfs(context)
+        val tawcroot = File(context.applicationInfo.nativeLibraryDir, "libtawcroot.so")
+        check(tawcroot.exists() && tawcroot.canExecute()) {
+            "libtawcroot.so 不存在或不可执行: $tawcroot"
+        }
+        check(File(rootfs, "bin/bash").isFile) {
+            "Ubuntu rootfs 不存在: $rootfs（先按文档推入 rootfs-ubuntu）"
+        }
+        val pb = ProcessBuilder(
+            tawcroot.absolutePath,
+            "-r",
+            rootfs.absolutePath,
+            "-b",
+            "/dev:/dev",
+            "-b",
+            "/proc:/proc",
+            "-b",
+            "/sys:/sys",
+            "--",
+            "/usr/bin/env",
+            "-i",
+            "HOME=/root",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG=C.UTF-8",
+            "/bin/bash",
+            "-lc",
+            "exec /opt/sujinn/bin/sujinnd --home /var/lib/sujinn serve --lead stub --bind 127.0.0.1 --port 8787",
+        )
+        pb.directory(File(rootfs, "root"))
+        pb.redirectErrorStream(true)
+        pb.environment().apply {
+            clear()
+            put("TMPDIR", File(rootfs, "tmp").absolutePath)
+        }
+        return pb.start()
+    }
 }

@@ -12,6 +12,8 @@
 
 **v2 R1 手机内验证（2026-12-31）**：无线调试配对/连接成功（Xiaomi 15，Android 17）；用 ARM64 `adb` 覆盖安装当前 `0.2.3`（versionCode 5），`adb install -r`、`adb logcat`、`adb shell am start`、`uiautomator dump` 均可用。因为该机 `adb shell input tap` 被 `INJECT_EVENTS` 拦截，App 增加仅供调试的 `autorun_hello`/`autorun_hold` intent extra；自动验证结果：hello 输出 `guest boot ok: tawcroot works` 且 `exit=0`，hold 停止退出码 143，无崩溃；修复了停止时 `InterruptedIOException` 被误报为启动失败的问题。完整记录见 [docs/mobile-android-dev.md](docs/mobile-android-dev.md)。
 
+**v2 R1-A 阶段门禁（2026-12-31）：Engine boot PASS**：App 通过 tawcroot 启动 Ubuntu 24.04.5 arm64 rootfs，guest 内 `sujinnd`（`--lead stub`）就绪并输出 `sujinnd_ready`；App 界面显示 `engine 就绪`。经 `adb forward` 验证 `/api/health`（`status=ok`）和 `/api/ready`（`ready`）均返回 200，真机进程列表可见 `sujinnd`，无崩溃。rootfs 目前经 adb 推入 App 私有目录（约 43MB tar，App 内解包约 142MB，含 `sujinn-mcp`），`runtime/rootfs/verify-engine.sh` 可重复门禁。验收标准、证据与下一阶段（DSH ACP/MCP/FGS）见 [docs/r1-engine-boot-gate.md](docs/r1-engine-boot-gate.md)。
+
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 
 - 设计文档：[docs/design-v1.md](docs/design-v1.md)

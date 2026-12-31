@@ -39,6 +39,12 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var stoppingHold = false
 
+    @Volatile
+    private var engineProcess: Process? = null
+
+    @Volatile
+    private var stoppingEngine = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.i(TAG, "onCreate extras=${intent?.extras}")
@@ -54,6 +60,9 @@ class MainActivity : ComponentActivity() {
                 if (intent?.getBooleanExtra("autorun_hold", false) == true) {
                     startHold()
                     mainHandler.postDelayed({ stopHold() }, 4000)
+                }
+                if (intent?.getBooleanExtra("autorun_engine", false) == true) {
+                    startEngine()
                 }
             }
             MaterialTheme {
@@ -80,6 +89,18 @@ class MainActivity : ComponentActivity() {
                             enabled = running && holdProcess != null,
                         ) {
                             Text("停止 guest")
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = ::startEngine, enabled = !running) {
+                                Text("启动 engine")
+                            }
+                            Button(
+                                onClick = ::stopEngine,
+                                enabled = engineProcess != null,
+                            ) {
+                                Text("停止 engine")
+                            }
                         }
                         Spacer(Modifier.height(12.dp))
                         Text("输出:", style = MaterialTheme.typography.titleMedium)
@@ -169,6 +190,59 @@ class MainActivity : ComponentActivity() {
         stoppingHold = true
         Log.i(TAG, "guest hold stop requested")
         status = "停止 guest..."
+        p.destroy()
+    }
+
+    private fun startEngine() {
+        running = true
+        stoppingEngine = false
+        status = "启动 engine..."
+        output = ""
+        Thread {
+            try {
+                val p = GuestSmoke.startEngine(applicationContext)
+                engineProcess = p
+                val reader = p.inputStream.bufferedReader()
+                var ready = false
+                try {
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        Log.i(TAG, "engine: $line")
+                        if (!ready && line.contains("\"event\":\"sujinnd_ready\"")) {
+                            ready = true
+                            mainHandler.post {
+                                status = "engine 就绪"
+                                output = line
+                            }
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (!stoppingEngine) throw e
+                }
+                val code = p.waitFor()
+                engineProcess = null
+                Log.i(TAG, "engine exited: $code")
+                mainHandler.post {
+                    status = "engine 已退出"
+                    running = false
+                }
+            } catch (e: Throwable) {
+                engineProcess = null
+                Log.e(TAG, "engine failed", e)
+                mainHandler.post {
+                    status = "engine 启动失败"
+                    output = e.toString()
+                    running = false
+                }
+            }
+        }.start()
+    }
+
+    private fun stopEngine() {
+        val p = engineProcess ?: return
+        stoppingEngine = true
+        Log.i(TAG, "engine stop requested")
+        status = "停止 engine..."
         p.destroy()
     }
 

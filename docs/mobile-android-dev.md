@@ -12,6 +12,8 @@
 - 自动安装/跨 App 调试已通过无线 adb 打通，但需要用户开启无线调试；该机
   `adb shell input tap` 被系统拒绝，UI 交互需 App 测试入口、instrumentation
   或手机操控。
+- 已能在真机上通过 tawcroot 启动 Ubuntu 24.04 rootfs 和 `sujinnd` 引擎，
+  R1-A engine boot 门禁通过（2026-12-31）。
 - 当前手机内工具链的关键事实：
   - SDK 的 Linux ARM64 官方 NDK 目前只有 `ndk;31.0.16996043`（r31-beta1）；
     NDK 28.2 等稳定版只提供 x86_64 Linux 主机包。
@@ -159,6 +161,31 @@ adb shell am start -n com.sujinn.app/.MainActivity --ez autorun_hold true
 - 上述 intent extra 只用于开发/自动化验证；正式交互仍应使用 UI 或受控测试
   入口，不能让模型通过任意 extra 执行任务。
 
+## Ubuntu rootfs + engine（2026-12-31）
+
+- 使用 Ubuntu 24.04.5 base arm64 rootfs，压缩包约 43MB，App 内解包约 142MB
+  （含 `sujinn-mcp`）；
+  rootfs 放在 App 私有目录 `files/rootfs-ubuntu`。
+- `runtime/rootfs/build-ubuntu-rootfs.sh` 生成 rootfs（固定 SHA-256、放入
+  release `sujinnd`、CA 证书），`push-rootfs.sh` 通过 `adb push` 到
+  `/data/local/tmp` 后用 `run-as` + toybox tar 解包到 App 私有目录。
+  **这是开发期 provisioning，不是产品路径**；rootfs 尚未打进 APK 或做签名更新。
+- `GuestSmoke.startEngine` 以 `libtawcroot.so -r rootfs-ubuntu` 启动 guest，
+  绑定 `/dev`、`/proc`、`/sys`，用 `/usr/bin/env -i` 清环境后执行：
+  `sujinnd --home /var/lib/sujinn serve --lead stub --bind 127.0.0.1 --port 8787`。
+- 实测：`sujinnd_ready` JSON 输出；`/var/lib/sujinn/run/sujinnd.json` 写入；
+  `/api/health` 200、`/api/ready` 200；App 状态“engine 就绪”；进程列表可见
+  `sujinnd`。`runtime/rootfs/verify-engine.sh` 输出
+  `R1-A engine boot gate: PASS`。完整门禁见
+  [r1-engine-boot-gate.md](r1-engine-boot-gate.md)。
+- 本轮遇到的坑：
+  1. Ubuntu base 没有 CA 证书，`reqwest Client::new` 直接 panic
+     (`No CA certificates were loaded from the system`)；补
+     `/etc/ssl/certs/ca-certificates.crt` 后通过。
+  2. App 数据目录不能创建硬链接（`run-as` 下 `ln` 被拒）；rootfs tar 用
+     `--hard-dereference` 存为副本，符号链接保留，解包无错误。
+  3. 最终 rootfs 已放入 `sujinn-mcp`（10.1MB）；DSH lead 仍未启用。
+
 ## 无线调试（2026-12-31 已打通）
 
 Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图：
@@ -217,10 +244,9 @@ Ubuntu ARM64 adb 已装并启动 server。要自动化安装、logcat 和截图�
 
 ## 下一步
 
-1. tawcroot smoke 已通过：hello `exit=0`，hold 启动后可停止，退出码 143；
-   下一步继续搭 Ubuntu 24.04 最小 rootfs、engine
-   （sujinnd）和 App ↔ engine 的本地 IPC。
+1. R1-A engine boot 已通过：Ubuntu rootfs + `sujinnd` 就绪，健康检查通过。
+   下一阶段是 DSH ACP/固定工具/MCP 任务闭环和 App ↔ engine IPC。
 2. 把无线 adb 安装/logcat 用于后续每轮真机验证；保持手动安装和 App 内日志
-   导出作为降级。
+   导出作为降级。rootfs 之后要做成可验证的 APK/签名包，并加入 FGS/Keystore。
 3. 在 Sujinn 自己的 guest 里重做工具链 provisioning 和构建闭环，作为后续
    “App 开发”可选服务的技术验证；当前阶段不把它产品化。

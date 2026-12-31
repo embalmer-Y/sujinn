@@ -90,6 +90,17 @@ Xiaomi 15（Android 17）。无线 `adb install -r` 成功安装 App 0.2.3
 无崩溃。修复了停止时 `InterruptedIOException` 被误报为“启动失败”的问题。
 配对码/端口为当次动态信息，未写入仓库。
 
+**实施记录（2026-12-31，R1-A engine boot）**：构建 release `sujinnd`（24.6MB）、
+`sujinn-mcp`（10.1MB）和 Ubuntu 24.04.5 arm64 rootfs（约 43MB tar，App 内解包约 142MB），App 0.3.0 增加
+`rootfs-ubuntu` 启动入口（`--lead stub`，127.0.0.1:8787）。App 通过
+tawcroot 启动 `sujinnd` 并输出 `sujinnd_ready`；经 `adb forward` 验证
+`/api/health` 返回 200、`/api/ready` 返回 ready；界面显示 `engine 就绪`，
+真机进程列表可见 `sujinnd`，无崩溃。过程中修复两个环境问题：Ubuntu base
+缺 CA 证书导致 reqwest panic，以及 App 数据目录不能创建硬链接（tar 改用
+`--hard-dereference`）。rootfs 通过 adb + `run-as` 推入，尚未做成 APK
+资产/签名包；DSH ACP、固定工具和 token proxy 属于下一阶段。验收标准与证据
+见 `docs/r1-engine-boot-gate.md`。
+
 ## 0. 当前判断
 
 R0 的 40+8 任务、四臂、K=8 真实模型运行已经完成（1536 次，报告与原始
@@ -190,13 +201,17 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 - 无线调试配对/连接成功（2026-12-31，Xiaomi 15 / Android 17）；
   `adb install -r`、`adb logcat`、`am start`、`uiautomator dump` 可用；
   guest hello/hold 已通过 adb 自动验证。
+- R1-A engine boot 通过（2026-12-31）：Ubuntu 24.04.5 rootfs + release
+  `sujinnd` 在 guest 内启动，`sujinnd_ready`、`/api/health`、`/api/ready`
+  和进程存活全部验证。
 
 仍缺：
 
 - 无线调试每次仍需用户开启/保持配对窗口（设备重启或连接端口变化后需要重连）；
   该机 `adb shell input tap` 被 `INJECT_EVENTS` 拦截，UI 自动化需要 App
   测试入口、instrumentation 或手机操控。
-- 之后需要 Ubuntu 24.04 rootfs、engine、DSH ACP、FGS、SAF、Keystore 等。
+- 之后需要 DSH ACP、固定工具/MCP、任务 token proxy、FGS、SAF、Keystore 等；
+  rootfs 还需要打包/签名/更新流程，不能只依赖 adb 注入。
 - 产品化决定：客户端/引擎已采用 AGPL-3.0-only（2026-12-30，仓库根 `LICENSE`
   已切换），云端控制面按闭源规划；tawcroot 源码 MIT（完整 TAWC APK 的 GPL
   来自 `termux-extrakeys`），云账号/模型网关控制面仍需确认。这些阻塞
@@ -219,7 +234,7 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 验收：负向工具裁剪测试、token 预算拒绝测试、usage/token 账本一致性测试、
 服务槽端到端测试。全部不依赖真实厂商 key 也能跑（本地网关/mock 上游）。
 
-### 2.3 Android 最小闭包（tawcroot smoke 已通过 adb 验证；功能闭环未做）
+### 2.3 Android 最小闭包（tawcroot + engine boot 已通过；功能闭环未做）
 
 1. Kotlin/Compose 最小 App：启动/停止 tawcroot guest，用 ACP/IPC 调 engine，
    SAF 导入/导出，Keystore，FGS 通知，任务卡/审批，设备电量/热探针。
@@ -231,6 +246,14 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
    仓库/包内无第三方 CLI；服务槽/下载校验链路可行。
 5. 设备 guardrail 参考评测标准：30 分钟熄屏文件任务净电量 ≤5%、热状态
    ≤3、电池温度 ≤42℃、峰值 PSS ≤1.5GB（若当前设备达不到，记录并降级）。
+
+### 2.3.1 阶段门禁：R1-A Engine boot
+
+通过标准与实测证据见 [R1-A Engine boot 门禁](r1-engine-boot-gate.md)，本阶段
+要求真机内 Ubuntu 24.04 rootfs + `sujinnd` 启动成功、`sujinnd_ready` 输出、
+`/api/health` 与 `/api/ready` 通过、`sujinnd` 进程存活。**2026-12-31 已通过**
+（`--lead stub`；DSH ACP/工具闭环是下一阶段）。之后每次环境/启动相关改动都要
+回跑 `runtime/rootfs/verify-engine.sh`，除非明确记录例外。
 
 ### 2.4 第二后端/服务线 spike（工具链和后端抽象就绪后）
 
