@@ -49,12 +49,17 @@ MCP="$REPO_DIR/target/release/sujinn-mcp"
 if [ ! -x "$MCP" ]; then
     (cd "$REPO_DIR" && cargo build --release -p sujinn-mcp)
 fi
+TOOLS_MCP="$REPO_DIR/target/release/sujinn-tools-mcp"
+if [ ! -x "$TOOLS_MCP" ]; then
+    (cd "$REPO_DIR" && cargo build --release -p sujinn-mcp --bin sujinn-tools-mcp)
+fi
 GATEWAY="$REPO_DIR/target/release/sujinn-gateway"
 if [ ! -x "$GATEWAY" ]; then
     (cd "$REPO_DIR" && cargo build --release -p sujinn-gateway)
 fi
 
 mkdir -p "$ROOTFS/opt/sujinn/bin" "$ROOTFS/var/lib/sujinn" \
+    "$ROOTFS/var/lib/sujinn/workspace" \
     "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp"
 install -m 755 "$BIN" "$ROOTFS/opt/sujinn/bin/sujinnd.real"
 install -m 755 "$REPO_DIR/runtime/rootfs/start-sujinnd.sh" "$ROOTFS/opt/sujinn/bin/sujinnd"
@@ -98,6 +103,7 @@ fi
 # Companion used by the DSH lead later; also silences the lead's missing-MCP
 # warning during the stub-lead R1-A gate.
 install -m 755 "$MCP" "$ROOTFS/opt/sujinn/bin/sujinn-mcp"
+install -m 755 "$TOOLS_MCP" "$ROOTFS/opt/sujinn/bin/sujinn-tools-mcp"
 
 mkdir -p "$(dirname "$OUT")"
 # App-private data on Android rejects hardlink creation from runas_app

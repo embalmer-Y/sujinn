@@ -16,6 +16,8 @@
 
 **v2 R1-B1 阶段门禁（2026-12-31）：DSH ACP + 本地 mock 网关 PASS**：App `0.4.0` 启动含 Node 24.22.3、DSH 0.3.0-rc.2 和 ACP profile 的 Ubuntu rootfs；engine 日志确认 DSH provider 配置和 `lead backend: dsh version=Some("0.3.0-rc.2")`。经 adb forward 用 `sujinn` CLI 发送聊天，DSH ACP 经本地 mock 网关返回 `sujinn dev gateway mock reply`，`sujinn-mcp` 被启动，无崩溃，未使用真实模型 API key。当前通过开发期 wrapper 启动本地网关并写入 dummy key，产品必须替换为云端网关/任务令牌；固定工具/MCP 任务闭环、预算、FGS/SAF 与 rootfs 打包仍待办。验收标准与证据见 [docs/r1-dsh-acp-gate.md](docs/r1-dsh-acp-gate.md)。
 
+**v2 R1-B2 进展（2026-12-31，宿主 PASS，真机待 ADB 重连）**：engine 默认对 DSH 启用固定工具，Worker 挂载 `sujinn-tools-mcp`（`--root` 指向任务工作区），Lead 挂 `sujinn-mcp`。新增本地 token broker：gateway 以 `--require-task-tokens` 运行，启动时为 Lead 签发任务令牌、每次 Worker 尝试按任务剩余预算签发短期令牌并注入 `SUJINN_GATEWAY_KEY`，结束后结算 `attempts.tokens` 并撤销；任务预算耗尽会暂停任务。宿主验证：Worker 通过 `mcp__sujinn-tools__file_write` 写 `done.txt`，任务 `awaiting_review` → 验收 → `done`；网关 token 用量 5689，预算=1 时任务 paused、子任务 interrupted。App `0.5.0` 新增任务面板（OkHttp WebSocket/JSON-RPC，创建 Bot+任务、轮询、验收、读取交付物）；rootfs wrapper 改为启用真实任务令牌，mock 网关只在 tools 列表包含 file_write 时返回工具调用。门禁见 [docs/r1-worker-task-gate.md](docs/r1-worker-task-gate.md)。
+
 多 Bot 智能体软件。用户只面对一个聊天窗口；主 Bot 规划任务、按需组建 Bot 团队并汇总结果。
 
 - 设计文档：[docs/design-v1.md](docs/design-v1.md)

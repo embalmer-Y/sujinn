@@ -28,6 +28,7 @@ mod orchestrator;
 mod policy;
 mod rpc;
 mod state;
+mod tokens;
 
 use auth::ServerAuth;
 use state::{AppState, ServerOptions};
@@ -217,6 +218,10 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
         );
         dsh_impl = dsh_impl.with_provider(provider);
     }
+    // R1 default path: no DSH-native shell/file/web tools. Agents only get
+    // the explicitly configured MCP tool surfaces (lead orchestration or
+    // worker fixed tools).
+    dsh_impl = dsh_impl.with_fixed_tools();
     let dsh: Arc<dyn AgentAdapter> = Arc::new(dsh_impl);
     let stub: Arc<dyn AgentAdapter> = Arc::new(StubAdapter);
     let lead_adapter: Arc<dyn AgentAdapter> = match lead_backend.as_str() {
@@ -244,6 +249,7 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
     }
     let secrets = Arc::new(Secrets::for_home(&paths.home));
     let memory = Arc::new(Memory::new(&paths, db.clone(), events.clone()));
+    let token_broker = tokens::TokenBroker::from_env();
     let lead = lead::Lead::spawn(
         lead_adapter,
         &paths,
@@ -253,6 +259,17 @@ async fn serve(args: ServeArgs, home: Option<&Path>) -> anyhow::Result<()> {
         secrets.clone(),
         mcp,
     );
+    if let Some(broker) = &token_broker {
+        match broker.mint_lead().await {
+            Ok(token) => {
+                tracing::info!("minted lead task token");
+                lead.set_extra_env("SUJINN_GATEWAY_KEY", token.token);
+            }
+            Err(error) => {
+                tracing::warn!("cannot mint lead task token: {error}");
+            }
+        }
+    }
     approvals.attach_lead(lead.clone());
     let adapters = Arc::new(Adapters::new(vec![stub.clone(), dsh.clone()]));
     let orchestrator = orchestrator::Orchestrator::spawn(

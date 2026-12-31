@@ -112,6 +112,15 @@ CLI 发送聊天，DSH ACP 经本地 mock 网关返回 `sujinn dev gateway mock 
 任务令牌预算、FGS/SAF 与 rootfs 打包仍待办。门禁见
 `docs/r1-dsh-acp-gate.md`。
 
+**实施记录（2026-12-31，R1-B2 固定工具 + 任务令牌 + App 面板）**：engine
+默认对 DSH 启用固定工具，Worker 自动挂载 `sujinn-tools-mcp`（root=任务工作区）。
+新增本地 `TokenBroker`：gateway 以 `--require-task-tokens` 运行，Lead 启动时
+签发一个令牌，Worker 每次尝试按剩余预算签发短期令牌并结算/撤销；任务预算耗尽
+会暂停任务，修复了暂停时子任务卡在 running 的问题。宿主验证 Worker 通过固定
+工具写出 `done.txt`（任务 done，attempt tokens=5689）；预算=1 时 paused/
+interrupted。App 0.5.0 新增任务面板（OkHttp WebSocket/JSON-RPC）。真机验证
+待无线 adb 重连；门禁见 `docs/r1-worker-task-gate.md`。
+
 ## 0. 当前判断
 
 R0 的 40+8 任务、四臂、K=8 真实模型运行已经完成（1536 次，报告与原始
@@ -217,6 +226,8 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
   和进程存活全部验证。
 - R1-B1 DSH ACP 通过（2026-12-31）：engine 选择 DSH 0.3.0-rc.2；本地 mock
   网关下完成 `chat.send` → DSH ACP → 回复，`sujinn-mcp` 已启动；无真实模型费用。
+- R1-B2 宿主验证通过（2026-12-31）：Worker 固定工具任务闭环、任务令牌签发/
+  结算/撤销、预算耗尽暂停；App 0.5.0 任务面板已构建。真机待 ADB 重连。
 
 仍缺：
 
@@ -275,6 +286,13 @@ tawcroot + Rust engine + DSH ACP + 固定工具 + 本机 token proxy + SAF/FGS +
 engine 选择 DSH lead、配置本地 mock provider、通过 `chat.send` 完成 DSH ACP
 一轮回复、启动 `sujinn-mcp`，且不调用真实付费模型。**2026-12-31 已通过**。
 后续每次 DSH/provider/rootfs 相关改动都要回跑 engine 门禁和本页的聊天门禁。
+
+### 2.3.3 阶段门禁：R1-B2 固定工具任务 + 任务令牌预算 + App 任务面板
+
+通过标准与证据见 [R1-B2 门禁](r1-worker-task-gate.md)。宿主端已通过：
+Worker 只能用固定 MCP 工具完成 `done.txt` 文件任务，网关强制任务令牌并按
+token 预算拒绝，engine 结算/撤销任务令牌；App 任务面板已构建。**真机端待
+无线 adb 重连后验证**。之后每次 Worker/预算/任务 UI 相关改动都要回跑本门禁。
 
 ### 2.4 第二后端/服务线 spike（工具链和后端抽象就绪后）
 

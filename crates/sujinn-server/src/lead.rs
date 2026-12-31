@@ -135,6 +135,9 @@ pub struct Lead {
     notices: Arc<Notices>,
     memory: Arc<Memory>,
     secrets: Arc<Secrets>,
+    /// Per-process environment overrides injected into DSH (for example the
+    /// short-lived gateway token minted at engine startup for the R1 spike).
+    extra_env: Mutex<BTreeMap<String, String>>,
 }
 
 impl Lead {
@@ -165,6 +168,7 @@ impl Lead {
             notices: notices.clone(),
             memory,
             secrets,
+            extra_env: Mutex::new(BTreeMap::new()),
         });
         let worker = lead.clone();
         tokio::spawn(async move {
@@ -190,6 +194,13 @@ impl Lead {
     /// 后端 id：`dsh` 或 `stub`。
     pub fn backend_id(&self) -> &'static str {
         self.adapter.id()
+    }
+
+    pub fn set_extra_env(&self, key: &str, value: String) {
+        self.extra_env
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.to_string(), value);
     }
 
     /// 把一条用户消息交给主 Bot。用户消息本身已经由 `chat.send` 落库。
@@ -323,10 +334,20 @@ impl Lead {
                 .filter(|model| !model.trim().is_empty()),
             reasoning_effort: None,
             mcp_servers: self.mcp.clone().into_iter().collect(),
-            env: self.secrets.environment().unwrap_or_else(|error| {
-                tracing::warn!("cannot read secrets for the lead: {error}");
-                BTreeMap::new()
-            }),
+            env: {
+                let mut env = self.secrets.environment().unwrap_or_else(|error| {
+                    tracing::warn!("cannot read secrets for the lead: {error}");
+                    BTreeMap::new()
+                });
+                if let Ok(extra) = self.extra_env.lock() {
+                    env.extend(
+                        extra
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                }
+                env
+            },
         };
         let mut handle = self
             .adapter

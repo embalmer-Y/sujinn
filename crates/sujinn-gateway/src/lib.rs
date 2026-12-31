@@ -168,6 +168,9 @@ pub struct GatewayConfig {
     /// Mock 模式下的脚本化工具调用；第一次请求返回工具调用，看到 tool
     /// 结果后返回 `mock_reply`。仅用于开发/集成测试。
     pub mock_tool_call: Option<MockToolCall>,
+    /// 仅在请求的 tools 列表中确实提供该工具时才返回 mock 工具调用。
+    /// 用于同一网关同时服务 Lead（编排工具）和 Worker（固定工具）的本地联调。
+    pub mock_tool_requires_offer: bool,
 }
 
 impl Default for GatewayConfig {
@@ -180,6 +183,7 @@ impl Default for GatewayConfig {
             task_token_admin: None,
             require_task_tokens: false,
             mock_tool_call: None,
+            mock_tool_requires_offer: false,
         }
     }
 }
@@ -592,6 +596,7 @@ fn mock_chat(state: &GatewayState, token: &str, model: &str, body: &Value) -> Re
         });
     if let Some(tool) = &state.config.mock_tool_call
         && !has_tool_result
+        && (!state.config.mock_tool_requires_offer || request_offers_tool(body, &tool.name))
     {
         return mock_tool_chat(model, reply, tool, &usage, stream);
     }
@@ -651,6 +656,20 @@ fn mock_chat(state: &GatewayState, token: &str, model: &str, body: &Value) -> Re
         .chain(std::iter::once(Ok(Event::default().data("[DONE]"))))
         .collect();
     Sse::new(futures_util::stream::iter(events)).into_response()
+}
+
+fn request_offers_tool(body: &Value, name: &str) -> bool {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    == Some(name)
+                    || tool.get("name").and_then(Value::as_str) == Some(name)
+            })
+        })
 }
 
 fn mock_tool_chat(

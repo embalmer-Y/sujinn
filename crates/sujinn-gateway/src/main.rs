@@ -32,6 +32,9 @@ struct Cli {
     /// mock 模式：工具调用的 JSON 参数
     #[arg(long)]
     mock_tool_args: Option<String>,
+    /// mock 模式：只有请求 tools 列表真正提供该工具时才返回工具调用
+    #[arg(long, default_value_t = false)]
+    mock_tool_requires_offer: bool,
 }
 
 #[tokio::main]
@@ -62,6 +65,7 @@ async fn main() -> Result<()> {
             task_token_admin,
             require_task_tokens: cli.require_task_tokens,
             mock_tool_call,
+            mock_tool_requires_offer: cli.mock_tool_requires_offer,
         },
         ledger,
     )?;

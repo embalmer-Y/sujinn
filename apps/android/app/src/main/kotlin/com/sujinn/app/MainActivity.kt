@@ -11,11 +11,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -25,6 +29,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 
 class MainActivity : ComponentActivity() {
@@ -45,6 +52,16 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var stoppingEngine = false
 
+    private var taskGoal by mutableStateOf("在任务工作区创建 done.txt")
+    private var taskPhase by mutableStateOf("未运行")
+    private var taskDetail by mutableStateOf("")
+    private var taskResult by mutableStateOf("")
+    private var taskDeliverable by mutableStateOf("")
+    private var taskCanAccept by mutableStateOf(false)
+    private var taskBusy by mutableStateOf(false)
+    private var taskId by mutableStateOf<String?>(null)
+    private var subtaskId by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.i(TAG, "onCreate extras=${intent?.extras}")
@@ -64,10 +81,17 @@ class MainActivity : ComponentActivity() {
                 if (intent?.getBooleanExtra("autorun_engine", false) == true) {
                     startEngine()
                 }
+                if (intent?.getBooleanExtra("autorun_task", false) == true) {
+                    mainHandler.postDelayed({ runExampleTask() }, 2500)
+                }
             }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .padding(16.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
                         Text(
                             "Sujinn R1 · tawcroot",
                             style = MaterialTheme.typography.headlineSmall,
@@ -100,6 +124,44 @@ class MainActivity : ComponentActivity() {
                                 enabled = engineProcess != null,
                             ) {
                                 Text("停止 engine")
+                            }
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Text("任务面板", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = taskGoal,
+                            onValueChange = { taskGoal = it },
+                            label = { Text("任务目标") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = ::runExampleTask, enabled = !taskBusy) {
+                                Text("运行示例任务")
+                            }
+                            Button(
+                                onClick = ::acceptTask,
+                                enabled = !taskBusy && taskCanAccept,
+                            ) {
+                                Text("验收交付")
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("任务状态: $taskPhase")
+                        if (taskDetail.isNotEmpty()) {
+                            Text(taskDetail, fontFamily = FontFamily.Monospace)
+                        }
+                        if (taskResult.isNotEmpty()) {
+                            Text("结果:", style = MaterialTheme.typography.titleSmall)
+                            SelectionContainer {
+                                Text(taskResult, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                        if (taskDeliverable.isNotEmpty()) {
+                            Text("交付物:", style = MaterialTheme.typography.titleSmall)
+                            SelectionContainer {
+                                Text(taskDeliverable, fontFamily = FontFamily.Monospace)
                             }
                         }
                         Spacer(Modifier.height(12.dp))
@@ -244,6 +306,191 @@ class MainActivity : ComponentActivity() {
         Log.i(TAG, "engine stop requested")
         status = "停止 engine..."
         p.destroy()
+    }
+
+    private fun engineMetadata(): JSONObject {
+        val file = File(
+            applicationContext.filesDir,
+            "rootfs-ubuntu/var/lib/sujinn/run/sujinnd.json",
+        )
+        return JSONObject(file.readText())
+    }
+
+    private fun runExampleTask() {
+        if (taskBusy) return
+        taskBusy = true
+        taskCanAccept = false
+        taskPhase = "连接 engine..."
+        taskDetail = ""
+        taskResult = ""
+        taskDeliverable = ""
+        val goal = taskGoal.trim().ifEmpty { "在任务工作区创建 done.txt" }
+        Thread {
+            var client: EngineClient? = null
+            try {
+                val metadata = engineMetadata()
+                client = EngineClient(
+                    metadata.getInt("port"),
+                    metadata.getString("auth_token"),
+                )
+                client.connect()
+                client.request(
+                    "settings.set",
+                    JSONObject().put("key", "approval.policy").put("value", "auto"),
+                    idempotent = true,
+                )
+                val bot = client.request(
+                    "bots.create",
+                    JSONObject()
+                        .put("name", "AndroidWorker-${System.currentTimeMillis()}")
+                        .put("role", "文件任务 Worker")
+                        .put(
+                            "prompt",
+                            "使用会话提供的固定工具完成文件任务；不得使用任意 shell。",
+                        )
+                        .put("backend", "dsh")
+                        .put("permission", "write"),
+                    idempotent = true,
+                ).getJSONObject("bot")
+                val created = client.request(
+                    "tasks.create",
+                    JSONObject()
+                        .put("title", "手机任务示例")
+                        .put("goal", goal)
+                        .put(
+                            "spec",
+                            "使用固定工具在任务工作区写入 done.txt；不得使用任意 shell。",
+                        )
+                        .put("cwd", "/var/lib/sujinn/workspace")
+                        .put("complexity", "simple")
+                        .put(
+                            "subtasks",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("title", "写入 done.txt")
+                                    .put("description", "使用固定工具 file_write 创建 done.txt")
+                                    .put(
+                                        "acceptance",
+                                        "done.txt 存在，内容为 done by sujinn fixed tool",
+                                    )
+                                    .put("bot_id", bot.getString("id"))
+                                    .put("kind", "write"),
+                            ),
+                        ),
+                    idempotent = true,
+                )
+                val currentTaskId = created.getJSONObject("task").getString("id")
+                val currentSubtaskId = created.getJSONArray("subtasks").getJSONObject(0)
+                    .getString("id")
+                taskId = currentTaskId
+                subtaskId = currentSubtaskId
+                Log.i(TAG, "task created: $currentTaskId")
+                var awaitingReview = false
+                for (i in 1..120) {
+                    val detail = client.request(
+                        "tasks.get",
+                        JSONObject().put("task_id", currentTaskId),
+                    )
+                    val taskStatus = detail.getJSONObject("task").getString("status")
+                    val sub = detail.getJSONArray("subtasks").getJSONObject(0)
+                    val subStatus = sub.getString("status")
+                    val result = sub.optString("result")
+                    val error = sub.optString("last_error")
+                    mainHandler.post {
+                        taskPhase = "任务 $taskStatus / 子任务 $subStatus"
+                        taskDetail = buildString {
+                            append("目标: $goal\n")
+                            append("验收: 工作区存在 done.txt\n")
+                            if (result.isNotEmpty()) append("Worker 结果: $result\n")
+                            if (error.isNotEmpty()) append("错误: $error\n")
+                        }
+                        taskResult = result
+                    }
+                    if (subStatus == "awaiting_review") {
+                        awaitingReview = true
+                        break
+                    }
+                    if (taskStatus in setOf("done", "failed", "cancelled", "interrupted", "paused") ||
+                        subStatus in setOf("failed", "cancelled", "interrupted")
+                    ) {
+                        break
+                    }
+                    Thread.sleep(1000)
+                }
+                mainHandler.post {
+                    taskCanAccept = awaitingReview
+                    taskBusy = false
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "task flow failed", e)
+                mainHandler.post {
+                    taskPhase = "任务失败"
+                    taskDetail = e.toString()
+                    taskBusy = false
+                }
+            } finally {
+                client?.close()
+            }
+        }.start()
+    }
+
+    private fun acceptTask() {
+        val currentSubtaskId = subtaskId ?: return
+        val currentTaskId = taskId ?: return
+        if (taskBusy) return
+        taskBusy = true
+        taskPhase = "验收中..."
+        Thread {
+            var client: EngineClient? = null
+            try {
+                val metadata = engineMetadata()
+                client = EngineClient(
+                    metadata.getInt("port"),
+                    metadata.getString("auth_token"),
+                )
+                client.connect()
+                client.request(
+                    "subtasks.accept",
+                    JSONObject().put("subtask_id", currentSubtaskId),
+                    idempotent = true,
+                )
+                for (i in 1..30) {
+                    val detail = client.request(
+                        "tasks.get",
+                        JSONObject().put("task_id", currentTaskId),
+                    )
+                    val status = detail.getJSONObject("task").getString("status")
+                    val subStatus = detail.getJSONArray("subtasks").getJSONObject(0)
+                        .getString("status")
+                    mainHandler.post {
+                        taskPhase = "任务 $status / 子任务 $subStatus"
+                    }
+                    if (status != "active") break
+                    Thread.sleep(500)
+                }
+                val file = File(
+                    applicationContext.filesDir,
+                    "rootfs-ubuntu/var/lib/sujinn/workspace/done.txt",
+                )
+                val content = if (file.exists()) file.readText() else "（done.txt 不存在）"
+                Log.i(TAG, "deliverable: $content")
+                mainHandler.post {
+                    taskDeliverable = content
+                    taskResult = "已验收；任务完成后显示交付物"
+                    taskCanAccept = false
+                    taskBusy = false
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "accept failed", e)
+                mainHandler.post {
+                    taskPhase = "验收失败"
+                    taskDetail = e.toString()
+                    taskBusy = false
+                }
+            } finally {
+                client?.close()
+            }
+        }.start()
     }
 
     companion object {

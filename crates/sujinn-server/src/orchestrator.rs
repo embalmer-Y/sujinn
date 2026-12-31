@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
-use sujinn_adapters::{Adapters, Permission, WorkerEvent, WorkerRequest};
+use sujinn_adapters::{Adapters, McpServerConfig, Permission, WorkerEvent, WorkerRequest};
 use sujinn_core::{CoreError, Db, EventLog, Paths, Secrets, now_ms, settings, workspace};
 use sujinn_proto::RpcError;
 use sujinn_proto::methods::*;
@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::Approvals;
 use crate::lead::Lead;
 use crate::rpc::{internal, memory_error, parse, to_value};
+use crate::tokens::{MintedToken, TokenBroker};
 
 const BOT_COLUMNS: &str = "id, name, role, description, prompt, backend, model, reasoning_effort, permission, status, created_at, last_used_at";
 const TASK_COLUMNS: &str = "id, title, goal, spec, complexity, status, cwd, project_id, branch, worktree_path, base_ref, base_commit, base_branch, merged_at, merge_error, branch_deleted_at, created_at, updated_at";
@@ -450,6 +451,8 @@ pub struct Orchestrator {
     secrets: Arc<Secrets>,
     /// 上次提醒预算超限的时间，避免每个 tick 都发通知。
     budget_warned_at: Mutex<Option<Instant>>,
+    /// 本地任务令牌代理（R1 开发网关）；未配置时保持旧的开发/eval 路径。
+    token_broker: Option<Arc<TokenBroker>>,
 }
 
 struct RunEntry {
@@ -550,6 +553,7 @@ impl Orchestrator {
             approvals,
             secrets,
             budget_warned_at: Mutex::new(None),
+            token_broker: TokenBroker::from_env().map(Arc::new),
         });
         if let Err(error) = orchestrator.recover_interrupted() {
             tracing::error!("cannot recover interrupted subtasks: {error}");
@@ -2741,7 +2745,7 @@ impl Orchestrator {
 
     /// 任务 token 预算用完时暂停任务，等用户提高预算后再恢复。
     fn enforce_task_budgets(&self) {
-        let limit = self.setting_usize("budget.task_tokens", 0, 0, 1_000_000_000) as i64;
+        let limit = self.task_token_budget_limit();
         if limit <= 0 {
             return;
         }
@@ -2786,6 +2790,33 @@ impl Orchestrator {
                 "[系统事件] 任务 {task_id} 达到了任务 token 预算（{limit}），已被暂停。请告诉用户提高 budget.task_tokens 后再恢复任务，或调整计划。"
             ));
         }
+    }
+
+    /// 任务 token 预算：优先用设置 `budget.task_tokens`，否则用本地令牌代理
+    /// 的默认预算（R1 开发网关）。
+    fn task_token_budget_limit(&self) -> i64 {
+        let setting = self.setting_usize("budget.task_tokens", 0, 0, 1_000_000_000) as i64;
+        if setting > 0 {
+            setting
+        } else {
+            self.token_broker
+                .as_ref()
+                .map(|broker| broker.task_budget_default() as i64)
+                .unwrap_or(0)
+        }
+    }
+
+    fn task_token_spent(&self, task_id: &str) -> i64 {
+        self.db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE(SUM(a.tokens), 0) FROM attempts a
+                     JOIN subtasks s ON s.id = a.subtask_id WHERE s.task_id = ?1",
+                    params![task_id],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap_or(0)
     }
 
     fn daily_budget_exceeded(&self) -> bool {
@@ -3339,6 +3370,19 @@ impl Orchestrator {
             return;
         }
 
+        if self.token_broker.is_some() {
+            let limit = self.task_token_budget_limit();
+            if limit > 0 && self.task_token_spent(&task.id) >= limit {
+                self.enforce_task_budgets();
+                tracing::warn!(
+                    task = %task.id,
+                    limit,
+                    "task token budget is exhausted before starting the worker"
+                );
+                return;
+            }
+        }
+
         let attempt_id = uuid::Uuid::new_v4().to_string();
         if let Err(error) = self.db.with(|conn| {
             conn.execute(
@@ -3381,6 +3425,24 @@ impl Orchestrator {
         };
 
         let work_dir = task_work_dir(&task);
+        let tool_mcp = if adapter.id() == "dsh" {
+            match worker_tools_mcp(&work_dir) {
+                Some(config) => vec![config],
+                None => {
+                    self.fail_subtask(
+                        &task.id,
+                        &subtask.id,
+                        &attempt_id,
+                        None,
+                        "sujinn-tools-mcp is not configured".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let memory_query = format!(
             "{} {} {} {}",
             task.title, task.goal, subtask.title, subtask.description
@@ -3396,6 +3458,52 @@ impl Orchestrator {
         if !memory_context.is_empty() {
             prompt = format!("{memory_context}\n\n{prompt}");
         }
+        let mut task_token: Option<MintedToken> = None;
+        if let Some(broker) = &self.token_broker {
+            let limit = self.task_token_budget_limit();
+            let spent = self.task_token_spent(&task.id);
+            let budget = limit.saturating_sub(spent) as u64;
+            if budget == 0 {
+                self.fail_subtask(
+                    &task.id,
+                    &subtask.id,
+                    &attempt_id,
+                    None,
+                    "task token budget is exhausted".to_string(),
+                )
+                .await;
+                return;
+            }
+            match broker.mint(&task.id, "worker", budget).await {
+                Ok(token) => {
+                    tracing::info!(
+                        task = %task.id,
+                        budget_tokens = token.budget_tokens,
+                        "minted worker task token"
+                    );
+                    task_token = Some(token);
+                }
+                Err(error) => {
+                    self.fail_subtask(
+                        &task.id,
+                        &subtask.id,
+                        &attempt_id,
+                        None,
+                        format!("cannot mint task token: {error}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        let mut worker_env = self.secrets.environment().unwrap_or_else(|error| {
+            tracing::warn!("cannot read secrets for the worker: {error}");
+            BTreeMap::new()
+        });
+        if let Some(token) = &task_token {
+            // Short-lived per-task token overrides any static dev key.
+            worker_env.insert("SUJINN_GATEWAY_KEY".to_string(), token.token.clone());
+        }
         let request = WorkerRequest {
             bot_id: bot.id.clone(),
             subtask_id: subtask.id.clone(),
@@ -3410,15 +3518,15 @@ impl Orchestrator {
             },
             model: bot.model.clone(),
             reasoning_effort: bot.reasoning_effort.clone(),
-            mcp_servers: vec![],
-            env: self.secrets.environment().unwrap_or_else(|error| {
-                tracing::warn!("cannot read secrets for the worker: {error}");
-                BTreeMap::new()
-            }),
+            mcp_servers: tool_mcp,
+            env: worker_env,
         };
         let mut handle = match adapter.start(request).await {
             Ok(handle) => handle,
             Err(error) => {
+                if let (Some(broker), Some(token)) = (&self.token_broker, &task_token) {
+                    let _ = broker.revoke(&token.token_id).await;
+                }
                 self.fail_subtask(
                     &task.id,
                     &subtask.id,
@@ -3474,6 +3582,31 @@ impl Orchestrator {
             && final_text.is_empty()
         {
             final_text = result.final_text.clone();
+        }
+        if let (Some(broker), Some(token)) = (&self.token_broker, &task_token) {
+            match broker.status(&token.token).await {
+                Ok(status) => {
+                    tracing::info!(
+                        spent_tokens = status.spent_tokens,
+                        remaining_tokens = status.remaining_tokens,
+                        valid = status.valid,
+                        "settled worker task token"
+                    );
+                    if let Err(error) = self.db.with(|conn| {
+                        conn.execute(
+                            "UPDATE attempts SET tokens = MAX(tokens, ?1) WHERE id = ?2",
+                            params![status.spent_tokens as i64, attempt_id],
+                        )?;
+                        Ok(())
+                    }) {
+                        tracing::warn!("cannot store task token usage: {error}");
+                    }
+                }
+                Err(error) => tracing::warn!("cannot read task token usage: {error}"),
+            }
+            if let Err(error) = broker.revoke(&token.token_id).await {
+                tracing::warn!("cannot revoke task token: {error}");
+            }
         }
         if cancel_requested || cancel.is_cancelled() {
             let stalled = progress
@@ -3822,8 +3955,15 @@ impl Orchestrator {
             tracing::warn!("task {task_id} vanished while failing a subtask");
             return;
         };
-        if subtask.status != "running" || task.status != "active" {
+        if subtask.status != "running" {
             // 暂停或取消已经先一步处理了它，不再自动重试，也不唤醒主 Bot。
+            return;
+        }
+        if task.status != "active" {
+            // Worker 失败时任务已经被预算闸门暂停/取消：不能把子任务永远留在
+            // running（否则恢复任务后调度器也看不到它）。按中断收尾。
+            self.finish_interrupted(subtask_id, attempt_id, session_id, String::new())
+                .await;
             return;
         }
         let failed_count: i64 = match self.db.with(|conn| {
@@ -3981,9 +4121,41 @@ impl Orchestrator {
 
 fn worker_system_prompt(bot: &Bot) -> String {
     format!(
-        "你是 sujinn 的 Bot「{}」。\n职责：{}\n{}\n\n规则：你只能在这个任务的工作区内工作；不要执行 git commit 或 git push；完成后如实报告你做了什么、验证了什么。",
+        "你是 sujinn 的 Bot「{}」。\n职责：{}\n{}\n\n规则：你只能在这个任务的工作区内工作；只能使用会话提供的固定 MCP 工具，不能使用任意 shell 或绕过工作区；不要执行 git commit 或 git push；完成后如实报告你做了什么、验证了什么。",
         bot.name, bot.role, bot.prompt
     )
+}
+
+/// Fixed-tool MCP for DSH workers. The command lives next to the engine in
+/// the guest (or `SUJINN_TOOLS_MCP_BIN` in development).
+fn worker_tools_mcp(work_dir: &str) -> Option<McpServerConfig> {
+    let candidate = std::env::var_os("SUJINN_TOOLS_MCP_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("sujinn-tools-mcp")))
+        });
+    let command = match candidate {
+        Some(path) if path.is_file() => std::fs::canonicalize(&path).unwrap_or(path),
+        _ => {
+            tracing::warn!(
+                "sujinn-tools-mcp was not found next to sujinnd and SUJINN_TOOLS_MCP_BIN is unset"
+            );
+            return None;
+        }
+    };
+    let mut args = vec!["--root".to_string(), work_dir.to_string()];
+    if let Some(python) = std::env::var_os("SUJINN_PYTHON_TOOLS") {
+        args.push("--python-tools".to_string());
+        args.push(std::path::PathBuf::from(python).display().to_string());
+    }
+    Some(McpServerConfig::Stdio {
+        name: "sujinn-tools".to_string(),
+        command: command.display().to_string(),
+        args,
+        env: BTreeMap::new(),
+    })
 }
 
 fn worker_prompt(task: &Task, subtask: &Subtask, note: Option<&str>, work_dir: &str) -> String {
